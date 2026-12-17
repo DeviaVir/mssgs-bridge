@@ -28,14 +28,19 @@ func New(baseURL, token string) *Client {
 	if baseURL == "" {
 		baseURL = "http://127.0.0.1:7444/mcp"
 	}
+	noRedirect := func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	return &Client{
 		baseURL: baseURL,
 		token:   strings.TrimSpace(token),
 		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout:       30 * time.Second,
+			CheckRedirect: noRedirect,
 		},
 		sseClient: &http.Client{
-			Timeout: 0, // long-lived SSE stream
+			Timeout:       0, // long-lived SSE stream
+			CheckRedirect: noRedirect,
 		},
 	}
 }
@@ -110,10 +115,9 @@ func (c *Client) callRPC(ctx context.Context, method string, params any) (json.R
 		return nil, fmt.Errorf("mcp HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 
-	jsonBytes := extractJSONPayload(raw)
-	var rpcResp rpcResponse
-	if err := json.Unmarshal(jsonBytes, &rpcResp); err != nil {
-		return nil, fmt.Errorf("failed to decode mcp rpc response: %w (body: %s)", err, truncate(string(raw), 240))
+	rpcResp, err := decodeRPCResponse(raw, id)
+	if err != nil {
+		return nil, err
 	}
 	if rpcResp.Error != nil {
 		return nil, rpcResp.Error
@@ -121,19 +125,65 @@ func (c *Client) callRPC(ctx context.Context, method string, params any) (json.R
 	return rpcResp.Result, nil
 }
 
-func extractJSONPayload(raw []byte) []byte {
+func decodeRPCResponse(raw []byte, expectedID int64) (*rpcResponse, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) > 0 && trimmed[0] == '{' {
-		return trimmed
+		var resp rpcResponse
+		if err := json.Unmarshal(trimmed, &resp); err != nil {
+			return nil, fmt.Errorf("failed to decode mcp rpc response: %w (body: %s)", err, truncate(string(raw), 240))
+		}
+		if expectedID != 0 && resp.ID != 0 && resp.ID != expectedID {
+			return nil, fmt.Errorf("mcp rpc response id mismatch: got %d, want %d", resp.ID, expectedID)
+		}
+		return &resp, nil
 	}
+
+	// Multiline SSE framing with bounded 4 MiB scanner buffer and JSON-RPC ID matching.
 	scanner := bufio.NewScanner(bytes.NewReader(trimmed))
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	var dataLines []string
+	var fallback *rpcResponse
+	checkEvent := func() *rpcResponse {
+		if len(dataLines) == 0 {
+			return nil
+		}
+		payload := strings.Join(dataLines, "\n")
+		dataLines = dataLines[:0]
+		var resp rpcResponse
+		if err := json.Unmarshal([]byte(payload), &resp); err != nil {
+			return nil
+		}
+		if resp.ID == expectedID && expectedID != 0 {
+			return &resp
+		}
+		if resp.ID != 0 || resp.Error != nil || len(resp.Result) > 0 {
+			copyResp := resp
+			fallback = &copyResp
+		}
+		return nil
+	}
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+		line := scanner.Text()
+		if line == "" {
+			if matched := checkEvent(); matched != nil {
+				return matched, nil
+			}
+			continue
+		}
 		if strings.HasPrefix(line, "data:") {
-			return []byte(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
 		}
 	}
-	return trimmed
+	if matched := checkEvent(); matched != nil {
+		return matched, nil
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("failed to scan sse rpc response: %w", err)
+	}
+	if fallback != nil {
+		return fallback, nil
+	}
+	return nil, fmt.Errorf("no matching JSON-RPC response in body: %s", truncate(string(raw), 240))
 }
 
 func truncate(s string, n int) string {
@@ -149,7 +199,7 @@ func (c *Client) Initialize(ctx context.Context) error {
 		"capabilities":    map[string]any{},
 		"clientInfo": map[string]any{
 			"name":    "mssgs-bridge",
-			"version": "0.2.0",
+			"version": "0.3.0",
 		},
 	})
 	return err
@@ -362,6 +412,209 @@ func (c *Client) UpdateChannel(ctx context.Context, serverGUID, channelGUID, nam
 		"channel_guid": channelGUID,
 		"name":         name,
 	}, nil)
+}
+
+func (c *Client) UpdateServer(ctx context.Context, serverGUID, name string) error {
+	return c.CallTool(ctx, "update_server", map[string]any{
+		"server_guid": serverGUID,
+		"name":        name,
+	}, nil)
+}
+
+func (c *Client) SetServerIcon(ctx context.Context, serverGUID, imageBase64 string) error {
+	return c.CallTool(ctx, "set_server_icon", map[string]any{
+		"server_guid":  serverGUID,
+		"image_base64": imageBase64,
+	}, nil)
+}
+
+type CustomEmoji struct {
+	Name     string `json:"name"`
+	URL      string `json:"url"`
+	ImageURL string `json:"image_url"`
+	ID       string `json:"id"`
+	EmojiID  string `json:"emoji_guid"`
+}
+
+func (e CustomEmoji) EffectiveURL() string {
+	return firstNonEmpty(e.URL, e.ImageURL)
+}
+
+func (c *Client) ListCustomEmojis(ctx context.Context, serverGUID string) ([]CustomEmoji, error) {
+	raw, err := c.CallToolRaw(ctx, "list_custom_emojis", map[string]any{"server_guid": serverGUID})
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Emojis []CustomEmoji `json:"emojis"`
+		Emotes []CustomEmoji `json:"emotes"`
+		Items  []CustomEmoji `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, err
+	}
+	if len(resp.Emojis) > 0 {
+		return resp.Emojis, nil
+	}
+	if len(resp.Emotes) > 0 {
+		return resp.Emotes, nil
+	}
+	return resp.Items, nil
+}
+
+type Sticker struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Title    string `json:"title"`
+	FilePath string `json:"file_path"`
+	Path     string `json:"path"`
+	URL      string `json:"url"`
+	MimeType string `json:"mime_type"`
+}
+
+func (s Sticker) EffectiveName() string {
+	return firstNonEmpty(s.Name, s.Title, s.ID)
+}
+
+func (s Sticker) EffectivePath() string {
+	return firstNonEmpty(s.FilePath, s.Path)
+}
+
+func (c *Client) ListStickers(ctx context.Context) ([]Sticker, error) {
+	var resp struct {
+		Stickers []Sticker `json:"stickers"`
+	}
+	if err := c.CallTool(ctx, "list_stickers", nil, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Stickers, nil
+}
+
+func (c *Client) ListPinnedMessages(ctx context.Context, channelGUID string) ([]Message, error) {
+	var resp struct {
+		Messages []Message `json:"messages"`
+		Pinned   []Message `json:"pinned"`
+	}
+	if err := c.CallTool(ctx, "list_pinned_messages", map[string]any{"channel_guid": channelGUID}, &resp); err != nil {
+		return nil, err
+	}
+	if len(resp.Messages) > 0 {
+		return resp.Messages, nil
+	}
+	return resp.Pinned, nil
+}
+
+func (c *Client) PinMessage(ctx context.Context, channelGUID, messageID string) error {
+	return c.CallTool(ctx, "pin_message", map[string]any{
+		"channel_guid": channelGUID,
+		"message_id":   messageID,
+	}, nil)
+}
+
+func (c *Client) UnpinMessage(ctx context.Context, channelGUID, messageID string) error {
+	return c.CallTool(ctx, "unpin_message", map[string]any{
+		"channel_guid": channelGUID,
+		"message_id":   messageID,
+	}, nil)
+}
+
+type StoryUser struct {
+	UserGUID    string   `json:"user_guid"`
+	Username    string   `json:"username"`
+	DisplayName string   `json:"display_name"`
+	ServerGUIDs []string `json:"server_guids"`
+}
+
+func (c *Client) ListStoryUsers(ctx context.Context) ([]StoryUser, error) {
+	var resp struct {
+		Users []StoryUser `json:"users"`
+	}
+	if err := c.CallTool(ctx, "list_story_users", nil, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Users, nil
+}
+
+type StoryItem struct {
+	ID        string `json:"id"`
+	URL       string `json:"url"`
+	MediaURL  string `json:"media_url"`
+	Type      string `json:"type"`
+	Caption   string `json:"caption"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+func (s StoryItem) EffectiveURL() string {
+	return firstNonEmpty(s.MediaURL, s.URL)
+}
+
+func (c *Client) ViewStory(ctx context.Context, userGUID string, markSeen bool) ([]StoryItem, error) {
+	var resp struct {
+		Stories []StoryItem `json:"stories"`
+		Items   []StoryItem `json:"items"`
+	}
+	if err := c.CallTool(ctx, "view_story", map[string]any{
+		"user_guid": userGUID,
+		"mark_seen": markSeen,
+	}, &resp); err != nil {
+		return nil, err
+	}
+	if len(resp.Stories) > 0 {
+		return resp.Stories, nil
+	}
+	return resp.Items, nil
+}
+
+type SearchHit struct {
+	MessageID   string `json:"message_id"`
+	ID          string `json:"id"`
+	ChannelGUID string `json:"channel_guid"`
+	ChannelName string `json:"channel_name"`
+	Author      string `json:"author"`
+	Snippet     string `json:"snippet"`
+	Content     string `json:"content"`
+	CMS         int64  `json:"cms"`
+}
+
+func (c *Client) SearchMessages(ctx context.Context, query, serverGUID, channelGUID string, limit int) ([]SearchHit, error) {
+	args := map[string]any{"query": query}
+	if serverGUID != "" {
+		args["server_guid"] = serverGUID
+	}
+	if channelGUID != "" {
+		args["channel_guid"] = channelGUID
+	}
+	if limit > 0 {
+		args["limit"] = limit
+	}
+	var resp struct {
+		Hits    []SearchHit `json:"hits"`
+		Results []SearchHit `json:"results"`
+	}
+	if err := c.CallTool(ctx, "search_messages", args, &resp); err != nil {
+		return nil, err
+	}
+	if len(resp.Hits) > 0 {
+		return resp.Hits, nil
+	}
+	return resp.Results, nil
+}
+
+type MentionEntry struct {
+	ChannelGUID string  `json:"channel_guid"`
+	ChannelName string  `json:"channel_name"`
+	ServerName  string  `json:"server_name"`
+	Message     Message `json:"message"`
+}
+
+func (c *Client) ListMentions(ctx context.Context) ([]MentionEntry, error) {
+	var resp struct {
+		Mentions []MentionEntry `json:"mentions"`
+	}
+	if err := c.CallTool(ctx, "list_mentions", nil, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Mentions, nil
 }
 
 // --- Mutes, blocks, DM requests, calls ---
@@ -688,6 +941,55 @@ func (l *SharedLocation) Coords() (float64, float64, bool) {
 	return lat, lon, true
 }
 
+type Reaction struct {
+	Emoji     string   `json:"emoji"`
+	UserGUIDs []string `json:"user_guids"`
+	Users     []string `json:"users"`
+	UserGUID  string   `json:"user_guid"`
+}
+
+func (r Reaction) EffectiveUsers() []string {
+	if len(r.UserGUIDs) > 0 {
+		return r.UserGUIDs
+	}
+	if len(r.Users) > 0 {
+		return r.Users
+	}
+	if r.UserGUID != "" {
+		return []string{r.UserGUID}
+	}
+	return nil
+}
+
+type ReactionList []Reaction
+
+func (rl *ReactionList) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil
+	}
+	if trimmed[0] == '[' {
+		var list []Reaction
+		if err := json.Unmarshal(trimmed, &list); err != nil {
+			return err
+		}
+		*rl = list
+		return nil
+	}
+	if trimmed[0] == '{' {
+		var byEmoji map[string][]string
+		if err := json.Unmarshal(trimmed, &byEmoji); err == nil {
+			out := make([]Reaction, 0, len(byEmoji))
+			for emoji, users := range byEmoji {
+				out = append(out, Reaction{Emoji: emoji, UserGUIDs: users})
+			}
+			*rl = out
+			return nil
+		}
+	}
+	return nil
+}
+
 type Message struct {
 	ID               string            `json:"id"`
 	MessageID        string            `json:"message_id"`
@@ -701,6 +1003,7 @@ type Message struct {
 	CMS              int64             `json:"cms"`
 	Attachments      []Attachment      `json:"attachments"`
 	ReplyTo          *ReplyRef         `json:"reply_to"`
+	Reactions        ReactionList      `json:"reactions"`
 	MessageContainer *MessageContainer `json:"message_container"`
 	Embeds           []Embed           `json:"embeds"`
 	Location         *SharedLocation   `json:"location"`
@@ -837,7 +1140,9 @@ func (c *Client) SendMessage(ctx context.Context, p SendMessageParams) (*SendMes
 			CMS       int64  `json:"cms"`
 		} `json:"message"`
 	}
-	_ = json.Unmarshal(raw, &parsed)
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, fmt.Errorf("failed to decode %s response: %w (raw: %s)", toolName, err, truncate(string(raw), 240))
+	}
 	out := &SendMessageResponse{
 		MessageID: firstNonEmpty(parsed.MessageID, parsed.ID),
 		CMS:       parsed.CMS,

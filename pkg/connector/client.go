@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,9 +26,21 @@ import (
 	"maunium.net/go/mautrix/bridgev2/simplevent"
 	"maunium.net/go/mautrix/bridgev2/status"
 	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
 
 	"github.com/DeviaVir/mssgs-bridge/pkg/mcpclient"
 )
+
+const (
+	profileCacheTTL      = 30 * time.Minute
+	maxOneViewFileBytes  = 50 * 1024 * 1024
+	maxSeenMsgIDsPerChan = 500
+)
+
+type cachedProfile struct {
+	profile   *mcpclient.Profile
+	fetchedAt time.Time
+}
 
 type MssgsClient struct {
 	Main      *MssgsConnector
@@ -36,9 +50,11 @@ type MssgsClient struct {
 	mcp       *mcpclient.Client
 	assetHTTP *http.Client
 
+	account  atomic.Pointer[mcpclient.Account]
+	loggedIn atomic.Bool
+	syncMu   sync.Mutex // serializes syncAll across poller, SSE list_changed, and !mssgs sync
+
 	mu                 sync.RWMutex
-	loggedIn           atomic.Bool
-	account            *mcpclient.Account
 	channels           map[string]mcpclient.Channel
 	servers            map[string]mcpclient.ManageableServer
 	dmPartnerByCh      map[string]string
@@ -49,12 +65,19 @@ type MssgsClient struct {
 	mutedServers       map[string]time.Time
 	blockedUsers       map[string]bool
 	dmRequests         map[string]mcpclient.DMRequest
-	lastSeenCMS        map[string]int64
+	reconciledCMS      map[string]int64
+	observedCMS        map[string]int64
+	seenMsgIDs         map[string]map[string]int64
 	lastConfirmedRead  map[string]int64
 	subscribed         map[string]bool
+	bridgeOwnedSubs    map[string]bool
+	channelActivity    map[string]time.Time
 	recentlySent       map[string]time.Time
 	lastMarkRead       map[string]time.Time
-	profileCache       map[string]*mcpclient.Profile
+	profileCache       map[string]cachedProfile
+	customEmojis       map[string]map[string]mcpclient.CustomEmoji
+	emojiMXCCache      map[string]id.ContentURIString
+	pinnedEvents       map[string][]id.EventID
 	viewingChannel     string
 	cancelLoop         context.CancelFunc
 	loopWG             sync.WaitGroup
@@ -80,8 +103,10 @@ var (
 	_ bridgev2.ContactListingNetworkAPI          = (*MssgsClient)(nil)
 	_ bridgev2.UserSearchingNetworkAPI           = (*MssgsClient)(nil)
 	_ bridgev2.RoomNameHandlingNetworkAPI        = (*MssgsClient)(nil)
+	_ bridgev2.RoomAvatarHandlingNetworkAPI      = (*MssgsClient)(nil)
 	_ bridgev2.MediaResolvingNetworkAPI          = (*MssgsClient)(nil)
 	_ bridgev2.ViewLimitedMediaHandlingNetworkAPI = (*MssgsClient)(nil)
+	_ bridgev2.StickerImportingNetworkAPI        = (*MssgsClient)(nil)
 )
 
 func NewMssgsClient(main *MssgsConnector, login *bridgev2.UserLogin, meta *UserLoginMetadata) *MssgsClient {
@@ -89,7 +114,7 @@ func NewMssgsClient(main *MssgsConnector, login *bridgev2.UserLogin, meta *UserL
 		Main:      main,
 		UserLogin: login,
 		Meta:      meta,
-		assetHTTP: &http.Client{Timeout: 30 * time.Second},
+		assetHTTP: newSafeAssetHTTPClient(),
 
 		channels:           make(map[string]mcpclient.Channel),
 		servers:            make(map[string]mcpclient.ManageableServer),
@@ -101,20 +126,47 @@ func NewMssgsClient(main *MssgsConnector, login *bridgev2.UserLogin, meta *UserL
 		mutedServers:       make(map[string]time.Time),
 		blockedUsers:       make(map[string]bool),
 		dmRequests:         make(map[string]mcpclient.DMRequest),
-		lastSeenCMS:        make(map[string]int64),
+		reconciledCMS:      make(map[string]int64),
+		observedCMS:        make(map[string]int64),
+		seenMsgIDs:         make(map[string]map[string]int64),
 		lastConfirmedRead:  make(map[string]int64),
 		subscribed:         make(map[string]bool),
+		bridgeOwnedSubs:    make(map[string]bool),
+		channelActivity:    make(map[string]time.Time),
 		recentlySent:       make(map[string]time.Time),
 		lastMarkRead:       make(map[string]time.Time),
-		profileCache:       make(map[string]*mcpclient.Profile),
+		profileCache:       make(map[string]cachedProfile),
+		customEmojis:       make(map[string]map[string]mcpclient.CustomEmoji),
+		emojiMXCCache:      make(map[string]id.ContentURIString),
+		pinnedEvents:       make(map[string][]id.EventID),
 	}
 }
 
 func (c *MssgsClient) GetUserID() networkid.UserID {
+	if acc := c.account.Load(); acc != nil && acc.UserGUID != "" {
+		return networkid.UserID(acc.UserGUID)
+	}
 	if c.Meta != nil && c.Meta.UserGUID != "" {
 		return networkid.UserID(c.Meta.UserGUID)
 	}
 	return networkid.UserID(c.UserLogin.ID)
+}
+
+func (c *MssgsClient) currentUsername() string {
+	if acc := c.account.Load(); acc != nil && acc.Username != "" {
+		return acc.Username
+	}
+	if c.Meta != nil {
+		return c.Meta.Username
+	}
+	return ""
+}
+
+func (c *MssgsClient) currentUploadLimit() int64 {
+	if acc := c.account.Load(); acc != nil && acc.UploadLimitBytes > 0 {
+		return acc.UploadLimitBytes
+	}
+	return 25 * 1024 * 1024
 }
 
 func (c *MssgsClient) IsThisUser(_ context.Context, userID networkid.UserID) bool {
@@ -148,7 +200,7 @@ func (c *MssgsClient) makeEventSender(authorGUID string) bridgev2.EventSender {
 func (c *MssgsClient) Connect(ctx context.Context) {
 	c.Disconnect()
 
-	token, err := c.Meta.ResolveToken()
+	token, err := c.Meta.ResolveToken(c.Main.Config.AllowedTokenDirs)
 	if err != nil || token == "" {
 		c.loggedIn.Store(false)
 		c.UserLogin.BridgeState.Send(status.BridgeState{
@@ -163,7 +215,17 @@ func (c *MssgsClient) Connect(ctx context.Context) {
 	if mcpURL == "" {
 		mcpURL = c.Main.Config.DefaultMCPURL
 	}
-	c.mcp = mcpclient.New(mcpURL, token)
+	validatedURL, err := ValidateMCPURL(mcpURL, c.Main.Config.AllowedMCPHosts)
+	if err != nil {
+		c.loggedIn.Store(false)
+		c.UserLogin.BridgeState.Send(status.BridgeState{
+			StateEvent: status.StateBadCredentials,
+			Error:      "mssgs-mcp-url-disallowed",
+			Message:    err.Error(),
+		})
+		return
+	}
+	c.mcp = mcpclient.New(validatedURL, token)
 
 	loopCtx, cancel := context.WithCancel(c.Main.br.BackgroundCtx)
 	c.mu.Lock()
@@ -228,17 +290,39 @@ func (c *MssgsClient) runSupervisor(ctx context.Context) {
 			continue
 		}
 
+		// P0 guard: refuse to silently hijack another mssgs account if the desktop app switched users.
+		expectedGUID := string(c.UserLogin.ID)
+		if c.Meta != nil && c.Meta.UserGUID != "" {
+			expectedGUID = c.Meta.UserGUID
+		}
+		if expectedGUID != "" && acc.UserGUID != expectedGUID {
+			c.loggedIn.Store(false)
+			log.Error().
+				Str("expected_user_guid", expectedGUID).
+				Str("actual_user_guid", acc.UserGUID).
+				Str("actual_username", acc.Username).
+				Msg("Local mssgs desktop app is signed into a different account; refusing to sync")
+			c.UserLogin.BridgeState.Send(status.BridgeState{
+				StateEvent:         status.StateBadCredentials,
+				Error:              "mssgs-account-mismatch",
+				Message:            fmt.Sprintf("Local mssgs desktop app is signed in as %s (%s), but this bridge login belongs to %s. Switch accounts in mssgs or relogin.", acc.Username, acc.UserGUID, expectedGUID),
+				BlockAutoReconnect: true,
+			})
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(30 * time.Second):
+			}
+			continue
+		}
+
 		backoff = 2 * time.Second
+		accCopy := *acc
+		c.account.Store(&accCopy)
+
 		c.mu.Lock()
-		c.account = acc
-		if acc.UserGUID != "" {
-			c.Meta.UserGUID = acc.UserGUID
-		}
-		if acc.Username != "" {
-			c.Meta.Username = acc.Username
-		}
-		// Reset subscription map on reconnect since desktop app restart clears subscriptions.
 		c.subscribed = make(map[string]bool)
+		c.bridgeOwnedSubs = make(map[string]bool)
 		c.mu.Unlock()
 		c.loggedIn.Store(true)
 
@@ -309,7 +393,19 @@ func parseMuteUntil(entry mcpclient.MutedEntry) time.Time {
 	return time.UnixMilli(untilMs)
 }
 
-func (c *MssgsClient) syncAccountAuxState(ctx context.Context) {
+type auxDiff struct {
+	changedMuteChannels map[string]bool
+	changedBlockedUsers map[string]bool
+	changedServers      map[string]bool
+}
+
+func (c *MssgsClient) syncAccountAuxState(ctx context.Context) auxDiff {
+	diff := auxDiff{
+		changedMuteChannels: make(map[string]bool),
+		changedBlockedUsers: make(map[string]bool),
+		changedServers:      make(map[string]bool),
+	}
+
 	if friends, err := c.mcp.ListFriends(ctx); err == nil {
 		c.mu.Lock()
 		for _, f := range friends {
@@ -326,8 +422,13 @@ func (c *MssgsClient) syncAccountAuxState(ctx context.Context) {
 	if servers, err := c.mcp.ListManageableServers(ctx); err == nil {
 		c.mu.Lock()
 		for _, s := range servers {
-			if s.ServerGUID != "" {
-				c.servers[s.ServerGUID] = s
+			if s.ServerGUID == "" {
+				continue
+			}
+			prev, existed := c.servers[s.ServerGUID]
+			c.servers[s.ServerGUID] = s
+			if existed && (prev.Name != s.Name || prev.Icon != s.Icon) {
+				diff.changedServers[s.ServerGUID] = true
 			}
 		}
 		c.mu.Unlock()
@@ -347,6 +448,34 @@ func (c *MssgsClient) syncAccountAuxState(ctx context.Context) {
 			}
 		}
 		c.mu.Lock()
+		for chGUID, t := range newCh {
+			if prev, ok := c.mutedChannels[chGUID]; !ok || !prev.Equal(t) {
+				diff.changedMuteChannels[chGUID] = true
+			}
+		}
+		for chGUID := range c.mutedChannels {
+			if _, ok := newCh[chGUID]; !ok {
+				diff.changedMuteChannels[chGUID] = true
+			}
+		}
+		for srvGUID, t := range newSrv {
+			if prev, ok := c.mutedServers[srvGUID]; !ok || !prev.Equal(t) {
+				for chGUID, ch := range c.channels {
+					if ch.ServerGUID == srvGUID {
+						diff.changedMuteChannels[chGUID] = true
+					}
+				}
+			}
+		}
+		for srvGUID := range c.mutedServers {
+			if _, ok := newSrv[srvGUID]; !ok {
+				for chGUID, ch := range c.channels {
+					if ch.ServerGUID == srvGUID {
+						diff.changedMuteChannels[chGUID] = true
+					}
+				}
+			}
+		}
 		c.mutedChannels = newCh
 		c.mutedServers = newSrv
 		c.mu.Unlock()
@@ -360,14 +489,107 @@ func (c *MssgsClient) syncAccountAuxState(ctx context.Context) {
 			}
 		}
 		c.mu.Lock()
+		for uid := range newBlocked {
+			if !c.blockedUsers[uid] {
+				diff.changedBlockedUsers[uid] = true
+			}
+		}
+		for uid := range c.blockedUsers {
+			if !newBlocked[uid] {
+				diff.changedBlockedUsers[uid] = true
+			}
+		}
 		c.blockedUsers = newBlocked
 		c.mu.Unlock()
+	}
+
+	return diff
+}
+
+// ensureSubscribed subscribes to a channel, adaptively evicting the least-recently-active
+// bridge-owned non-viewed channel if mssgs reports its user-account subscription slot limit is full.
+func (c *MssgsClient) ensureSubscribed(ctx context.Context, ch mcpclient.Channel) {
+	c.mu.RLock()
+	already := c.subscribed[ch.ChannelGUID]
+	c.mu.RUnlock()
+	if already {
+		return
+	}
+
+	if err := c.mcp.SubscribeChannel(ctx, ch.ChannelGUID); err == nil {
+		c.mu.Lock()
+		c.subscribed[ch.ChannelGUID] = true
+		c.bridgeOwnedSubs[ch.ChannelGUID] = true
+		if c.channelActivity[ch.ChannelGUID].IsZero() {
+			c.channelActivity[ch.ChannelGUID] = time.Now()
+		}
+		c.mu.Unlock()
+		return
+	}
+
+	// Only evict an idle lower-priority channel when promoting a viewed chat or a DM.
+	c.mu.RLock()
+	isViewed := c.viewingChannel == ch.ChannelGUID
+	var victim string
+	var oldest time.Time
+	for subCh := range c.bridgeOwnedSubs {
+		if subCh == ch.ChannelGUID || subCh == c.viewingChannel {
+			continue
+		}
+		subMeta := c.channels[subCh]
+		// Never evict a DM to make room for a community channel.
+		if ch.Type != "dm" && subMeta.Type == "dm" {
+			continue
+		}
+		act := c.channelActivity[subCh]
+		if victim == "" || act.Before(oldest) {
+			victim = subCh
+			oldest = act
+		}
+	}
+	c.mu.RUnlock()
+
+	if victim == "" || (!isViewed && ch.Type != "dm") {
+		return
+	}
+
+	if err := c.mcp.UnsubscribeChannel(ctx, victim); err == nil {
+		c.mu.Lock()
+		delete(c.subscribed, victim)
+		delete(c.bridgeOwnedSubs, victim)
+		c.mu.Unlock()
+		if err := c.mcp.SubscribeChannel(ctx, ch.ChannelGUID); err == nil {
+			c.mu.Lock()
+			c.subscribed[ch.ChannelGUID] = true
+			c.bridgeOwnedSubs[ch.ChannelGUID] = true
+			c.channelActivity[ch.ChannelGUID] = time.Now()
+			c.mu.Unlock()
+			c.UserLogin.Log.Debug().
+				Str("evicted", victim).
+				Str("subscribed", ch.ChannelGUID).
+				Msg("Rotated mssgs live subscription slot")
+		}
 	}
 }
 
 func (c *MssgsClient) syncAll(ctx context.Context, isInitial bool) {
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+
 	log := c.UserLogin.Log
-	c.syncAccountAuxState(ctx)
+	diff := c.syncAccountAuxState(ctx)
+
+	if isInitial {
+		c.refreshCustomEmojis(ctx)
+	}
+
+	// Emit live server space updates when a managed server's name or icon changed.
+	for srvGUID := range diff.changedServers {
+		c.mu.RLock()
+		srv := c.servers[srvGUID]
+		c.mu.RUnlock()
+		c.syncServerSpace(ctx, srvGUID, srv.Name)
+	}
 
 	channels, err := c.mcp.ListChannels(ctx)
 	if err != nil {
@@ -375,40 +597,39 @@ func (c *MssgsClient) syncAll(ctx context.Context, isInitial bool) {
 		return
 	}
 
-	// Prioritize DMs first for live SSE subscription slots, then community text channels.
+	// Prioritize currently viewed chat, then DMs, then community text channels.
+	c.mu.RLock()
+	viewed := c.viewingChannel
+	c.mu.RUnlock()
+
 	ordered := make([]mcpclient.Channel, 0, len(channels))
 	for _, ch := range channels {
-		if ch.Type == "dm" {
+		if ch.ChannelGUID == viewed && ch.Type != "voice" && ch.Type != "watch_party" {
 			ordered = append(ordered, ch)
 		}
 	}
 	for _, ch := range channels {
-		if ch.Type != "dm" && ch.Type != "voice" && ch.Type != "watch_party" {
+		if ch.ChannelGUID != viewed && ch.Type == "dm" {
+			ordered = append(ordered, ch)
+		}
+	}
+	for _, ch := range channels {
+		if ch.ChannelGUID != viewed && ch.Type != "dm" && ch.Type != "voice" && ch.Type != "watch_party" {
 			ordered = append(ordered, ch)
 		}
 	}
 
-	seenServers := make(map[string]string) // server_guid -> server_name
+	seenServers := make(map[string]string)
 
 	for _, ch := range ordered {
 		c.mu.Lock()
-		_, existed := c.channels[ch.ChannelGUID]
+		prevCh, existed := c.channels[ch.ChannelGUID]
 		c.channels[ch.ChannelGUID] = ch
-		isSub := c.subscribed[ch.ChannelGUID]
-		prevCMS := c.lastSeenCMS[ch.ChannelGUID]
+		prevReconciled := c.reconciledCMS[ch.ChannelGUID]
 		prevRead := c.lastConfirmedRead[ch.ChannelGUID]
 		c.mu.Unlock()
 
-		if !isSub {
-			if err := c.mcp.SubscribeChannel(ctx, ch.ChannelGUID); err == nil {
-				c.mu.Lock()
-				c.subscribed[ch.ChannelGUID] = true
-				c.mu.Unlock()
-				log.Debug().Str("channel_guid", ch.ChannelGUID).Str("name", ch.Name).Msg("Subscribed to mssgs channel")
-			} else {
-				log.Debug().Err(err).Str("channel_guid", ch.ChannelGUID).Msg("Could not subscribe to mssgs channel (will rely on stamp polling)")
-			}
-		}
+		c.ensureSubscribed(ctx, ch)
 
 		stamp, stampErr := c.mcp.GetChannelStamp(ctx, ch.ChannelGUID)
 		latestCMS := int64(0)
@@ -424,7 +645,6 @@ func (c *MssgsClient) syncAll(ctx context.Context, isInitial bool) {
 			}
 		}
 
-		// Create parent Space portal for community server channels when enabled.
 		if c.Main.Config.WantServerSpaces() && ch.Type != "dm" && ch.ServerGUID != "" {
 			if _, ok := seenServers[ch.ServerGUID]; !ok {
 				seenServers[ch.ServerGUID] = ch.ServerName
@@ -454,21 +674,66 @@ func (c *MssgsClient) syncAll(ctx context.Context, isInitial bool) {
 				LatestMessageTS: latestTS,
 			})
 			c.mu.Lock()
-			if latestCMS > c.lastSeenCMS[ch.ChannelGUID] {
-				c.lastSeenCMS[ch.ChannelGUID] = latestCMS
+			if latestCMS > c.reconciledCMS[ch.ChannelGUID] {
+				c.reconciledCMS[ch.ChannelGUID] = latestCMS
+			}
+			if latestCMS > c.observedCMS[ch.ChannelGUID] {
+				c.observedCMS[ch.ChannelGUID] = latestCMS
 			}
 			if confirmedCMS > c.lastConfirmedRead[ch.ChannelGUID] {
 				c.lastConfirmedRead[ch.ChannelGUID] = confirmedCMS
 			}
 			c.mu.Unlock()
+			c.syncPinnedMessages(ctx, ch.ChannelGUID)
 			continue
 		}
 
-		if latestCMS > prevCMS {
-			c.catchUpChannel(ctx, ch.ChannelGUID, prevCMS)
+		// Live inbox diff: emit targeted ChatInfoChange when mute, block, or channel name changed.
+		var changedInfo *bridgev2.ChatInfo
+		if diff.changedMuteChannels[ch.ChannelGUID] {
+			if changedInfo == nil {
+				changedInfo = &bridgev2.ChatInfo{}
+			}
+			changedInfo.UserLocal = &bridgev2.UserLocalPortalInfo{MutedUntil: c.computeMuteState(ch)}
+		}
+		if ch.Type == "dm" {
+			c.mu.RLock()
+			partner := c.dmPartnerByCh[ch.ChannelGUID]
+			isBlocked := c.blockedUsers[partner]
+			c.mu.RUnlock()
+			if partner != "" && diff.changedBlockedUsers[partner] {
+				if changedInfo == nil {
+					changedInfo = &bridgev2.ChatInfo{}
+				}
+				changedInfo.UserBlocked = ptr.Ptr(isBlocked)
+			}
+		} else if prevCh.Name != ch.Name || prevCh.ServerName != ch.ServerName {
+			if changedInfo == nil {
+				changedInfo = &bridgev2.ChatInfo{}
+			}
+			name := c.formatChannelDisplayName(ch)
+			changedInfo.Name = ptr.Ptr(name)
+		}
+		if changedInfo != nil {
+			c.UserLogin.Bridge.QueueRemoteEvent(c.UserLogin, &simplevent.ChatInfoChange{
+				EventMeta: simplevent.EventMeta{
+					Type:         bridgev2.RemoteEventChatInfoChange,
+					PortalKey:    c.makePortalKey(ch.ChannelGUID),
+					OnlyExisting: true,
+					Timestamp:    time.Now(),
+				},
+				ChatInfoChange: &bridgev2.ChatInfoChange{
+					ChatInfo: changedInfo,
+				},
+			})
 		}
 
-		// Sync read receipts from mssgs -> Beeper when user read the chat on another mssgs device.
+		// Reconcile against reconciledCMS (NOT observedCMS) so an out-of-order SSE event or outbound send
+		// never masks missed messages during catch-up.
+		if latestCMS > prevReconciled {
+			c.catchUpChannel(ctx, ch.ChannelGUID, prevReconciled)
+		}
+
 		if confirmedCMS > prevRead && confirmedCMS > 0 {
 			c.mu.Lock()
 			c.lastConfirmedRead[ch.ChannelGUID] = confirmedCMS
@@ -485,6 +750,8 @@ func (c *MssgsClient) syncAll(ctx context.Context, isInitial bool) {
 				ReadUpToStreamOrder: confirmedCMS,
 			})
 		}
+
+		c.syncPinnedMessages(ctx, ch.ChannelGUID)
 	}
 
 	if c.Main.Config.WantDMRequests() {
@@ -553,16 +820,16 @@ func (c *MssgsClient) syncDMRequests(ctx context.Context) {
 	}
 	active := make(map[string]mcpclient.DMRequest, len(reqs))
 	for _, r := range reqs {
-		id := r.EffectiveID()
-		if id == "" {
+		reqID := r.EffectiveID()
+		if reqID == "" {
 			continue
 		}
-		active[id] = r
+		active[reqID] = r
 		c.mu.RLock()
-		_, existed := c.dmRequests[id]
+		_, existed := c.dmRequests[reqID]
 		c.mu.RUnlock()
 		if !existed {
-			portalID := PortalPrefixDMRequest + id
+			portalID := PortalPrefixDMRequest + reqID
 			senderGUID := r.EffectiveUserGUID()
 			members := bridgev2.ChatMemberMap{}
 			members.Set(bridgev2.ChatMember{
@@ -610,7 +877,7 @@ func (c *MssgsClient) syncDMRequests(ctx context.Context) {
 							p.Metadata = meta
 						}
 						meta.ChannelType = "dm_request"
-						meta.DMRequestID = id
+						meta.DMRequestID = reqID
 						meta.OtherUserGUID = senderGUID
 						meta.ChannelName = r.EffectiveName()
 						return true
@@ -629,7 +896,7 @@ func (c *MssgsClient) syncDMRequests(ctx context.Context) {
 					CreatePortal: true,
 					Timestamp:    ts,
 				},
-				ID: networkid.MessageID("dmreq-intro-" + id),
+				ID: networkid.MessageID("dmreq-intro-" + reqID),
 				Data: &bridgev2.ConvertedMessage{
 					Parts: []*bridgev2.ConvertedMessagePart{{
 						Type: event.EventMessage,
@@ -657,23 +924,57 @@ func (c *MssgsClient) syncDMRequests(ctx context.Context) {
 			})
 		}
 	}
-	for id, req := range active {
-		c.dmRequests[id] = req
+	for reqID, req := range active {
+		c.dmRequests[reqID] = req
 	}
 	c.mu.Unlock()
 }
 
 func (c *MssgsClient) catchUpChannel(ctx context.Context, channelGUID string, afterCMS int64) {
-	resp, err := c.mcp.ReadChannel(ctx, channelGUID, 50)
+	// Fetch up to 200 messages so bursts > 50 are never missed during catch-up.
+	resp, err := c.mcp.ReadChannel(ctx, channelGUID, 200)
 	if err != nil {
 		c.UserLogin.Log.Warn().Err(err).Str("channel_guid", channelGUID).Msg("Failed to catch up mssgs channel")
 		return
 	}
-	for _, msg := range resp.Messages {
-		if msg.CMS <= afterCMS {
+	if resp.Stale {
+		c.UserLogin.Log.Warn().
+			Str("channel_guid", channelGUID).
+			Int64("newest_cms", resp.NewestCMS).
+			Int64("channel_latest_cms", resp.ChannelLatestCMS).
+			Msg("mssgs read_channel reported stale cache; will retry on next poll")
+	}
+
+	msgs := slices.Clone(resp.Messages)
+	slices.SortStableFunc(msgs, func(a, b mcpclient.Message) int {
+		return cmp.Compare(a.CMS, b.CMS)
+	})
+
+	// Overlap the window slightly (5s) and reconcile via RemoteEventMessageUpsert so late-arriving
+	// edits or messages with equal timestamps are reconciled without creating duplicates.
+	windowStart := afterCMS - 5000
+	if windowStart < 0 {
+		windowStart = 0
+	}
+	maxServedCMS := afterCMS
+	for _, msg := range msgs {
+		if msg.CMS > maxServedCMS {
+			maxServedCMS = msg.CMS
+		}
+		if msg.CMS <= windowStart {
 			continue
 		}
-		c.enqueueIncomingMessage(msg)
+		c.enqueueIncomingMessage(msg, true)
+		c.enqueueMessageReactions(msg)
+	}
+
+	// Only advance reconciledCMS when the read was non-stale.
+	if !resp.Stale && maxServedCMS > afterCMS {
+		c.mu.Lock()
+		if maxServedCMS > c.reconciledCMS[channelGUID] {
+			c.reconciledCMS[channelGUID] = maxServedCMS
+		}
+		c.mu.Unlock()
 	}
 }
 
@@ -734,6 +1035,17 @@ func (c *MssgsClient) computeMuteState(ch mcpclient.Channel) *time.Time {
 		}
 	}
 	return ptr.Ptr(bridgev2.Unmuted)
+}
+
+func (c *MssgsClient) formatChannelDisplayName(ch mcpclient.Channel) string {
+	name := ch.Name
+	if name != "" && !strings.HasPrefix(name, "#") {
+		name = "#" + name
+	}
+	if ch.ServerName != "" && ch.ServerName != "Direct Messages" && (c.Main.Config.WantServerInChannelName() || !c.Main.Config.WantServerSpaces()) {
+		name = fmt.Sprintf("%s (%s)", name, ch.ServerName)
+	}
+	return name
 }
 
 func (c *MssgsClient) buildChatInfo(ctx context.Context, ch mcpclient.Channel) *bridgev2.ChatInfo {
@@ -834,13 +1146,7 @@ func (c *MssgsClient) buildChatInfo(ctx context.Context, ch mcpclient.Channel) *
 		}
 	}
 
-	name := ch.Name
-	if name != "" && !strings.HasPrefix(name, "#") {
-		name = "#" + name
-	}
-	if ch.ServerName != "" && ch.ServerName != "Direct Messages" && (c.Main.Config.WantServerInChannelName() || !c.Main.Config.WantServerSpaces()) {
-		name = fmt.Sprintf("%s (%s)", name, ch.ServerName)
-	}
+	name := c.formatChannelDisplayName(ch)
 
 	var parentID *networkid.PortalID
 	if c.Main.Config.WantServerSpaces() && ch.ServerGUID != "" {
@@ -922,6 +1228,10 @@ func (c *MssgsClient) handleSSENotification(ctx context.Context, method string, 
 			return
 		}
 
+		c.mu.Lock()
+		c.channelActivity[msg.ChannelGUID] = time.Now()
+		c.mu.Unlock()
+
 		kind := strings.ToLower(firstNonEmpty(envelope.Action, envelope.Event, envelope.Type))
 		switch {
 		case msg.Deleted || kind == "delete" || kind == "deleted" || kind == "message_deleted":
@@ -938,8 +1248,49 @@ func (c *MssgsClient) handleSSENotification(ctx context.Context, method string, 
 		case msg.Edited || kind == "edit" || kind == "edited" || kind == "message_edited" || kind == "update":
 			c.enqueueIncomingEdit(msg)
 		default:
-			c.enqueueIncomingMessage(msg)
+			c.enqueueIncomingMessage(msg, false)
+			c.enqueueMessageReactions(msg)
 		}
+
+	case "notifications/mssgs/reaction", "notifications/mssgs/bot_event":
+		var reactEvt struct {
+			ChannelGUID string `json:"channel_guid"`
+			MessageID   string `json:"message_id"`
+			UserGUID    string `json:"user_guid"`
+			AuthorGUID  string `json:"author_guid"`
+			Emoji       string `json:"emoji"`
+			Action      string `json:"action"`
+			Type        string `json:"type"`
+			Removed     bool   `json:"removed"`
+		}
+		if err := json.Unmarshal(params, &reactEvt); err != nil {
+			return
+		}
+		uid := firstNonEmpty(reactEvt.UserGUID, reactEvt.AuthorGUID)
+		if reactEvt.ChannelGUID == "" || reactEvt.MessageID == "" || reactEvt.Emoji == "" || uid == "" {
+			return
+		}
+		action := strings.ToLower(firstNonEmpty(reactEvt.Action, reactEvt.Type))
+		if method == "notifications/mssgs/bot_event" && !strings.Contains(action, "react") {
+			return
+		}
+		emoji := variationselector.FullyQualify(reactEvt.Emoji)
+		evtType := bridgev2.RemoteEventReaction
+		if reactEvt.Removed || strings.Contains(action, "remove") || strings.Contains(action, "delete") {
+			evtType = bridgev2.RemoteEventReactionRemove
+		}
+		c.UserLogin.Bridge.QueueRemoteEvent(c.UserLogin, &simplevent.Reaction{
+			EventMeta: simplevent.EventMeta{
+				Type:         evtType,
+				PortalKey:    c.makePortalKey(reactEvt.ChannelGUID),
+				Sender:       c.makeEventSender(uid),
+				OnlyExisting: true,
+				Timestamp:    time.Now(),
+			},
+			TargetMessage: networkid.MessageID(reactEvt.MessageID),
+			EmojiID:       networkid.EmojiID(emoji),
+			Emoji:         emoji,
+		})
 
 	case "notifications/mssgs/typing":
 		var typ struct {
@@ -951,10 +1302,7 @@ func (c *MssgsClient) handleSSENotification(ctx context.Context, method string, 
 		if err := json.Unmarshal(params, &typ); err != nil {
 			return
 		}
-		uid := typ.UserGUID
-		if uid == "" {
-			uid = typ.AuthorGUID
-		}
+		uid := firstNonEmpty(typ.UserGUID, typ.AuthorGUID)
 		if typ.ChannelGUID == "" || uid == "" || uid == string(c.GetUserID()) {
 			return
 		}
@@ -1058,15 +1406,71 @@ func (c *MssgsClient) isRecentlySent(msgID string) bool {
 	return ok && time.Since(ts) < 2*time.Minute
 }
 
-func (c *MssgsClient) enqueueIncomingMessage(msg mcpclient.Message) {
+func (c *MssgsClient) recordSeenMessage(channelGUID, msgID string, cms int64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	chSeen := c.seenMsgIDs[channelGUID]
+	if chSeen == nil {
+		chSeen = make(map[string]int64)
+		c.seenMsgIDs[channelGUID] = chSeen
+	}
+	_, already := chSeen[msgID]
+	chSeen[msgID] = cms
+	if len(chSeen) > maxSeenMsgIDsPerChan {
+		// Trim oldest entries by CMS to bound memory.
+		var minCMS int64 = math.MaxInt64
+		var minID string
+		for id, ts := range chSeen {
+			if ts < minCMS {
+				minCMS = ts
+				minID = id
+			}
+		}
+		if minID != "" {
+			delete(chSeen, minID)
+		}
+	}
+	return already
+}
+
+func (c *MssgsClient) enqueueMessageReactions(msg mcpclient.Message) {
+	if len(msg.Reactions) == 0 || msg.EffectiveID() == "" || msg.ChannelGUID == "" {
+		return
+	}
+	for _, r := range msg.Reactions {
+		if r.Emoji == "" {
+			continue
+		}
+		emoji := variationselector.FullyQualify(r.Emoji)
+		for _, uid := range r.EffectiveUsers() {
+			if uid == "" {
+				continue
+			}
+			c.UserLogin.Bridge.QueueRemoteEvent(c.UserLogin, &simplevent.Reaction{
+				EventMeta: simplevent.EventMeta{
+					Type:         bridgev2.RemoteEventReaction,
+					PortalKey:    c.makePortalKey(msg.ChannelGUID),
+					Sender:       c.makeEventSender(uid),
+					OnlyExisting: true,
+					Timestamp:    time.Now(),
+				},
+				TargetMessage: networkid.MessageID(msg.EffectiveID()),
+				EmojiID:       networkid.EmojiID(emoji),
+				Emoji:         emoji,
+			})
+		}
+	}
+}
+
+func (c *MssgsClient) enqueueIncomingMessage(msg mcpclient.Message, useUpsert bool) {
 	msgID := msg.EffectiveID()
 	if msgID == "" || msg.ChannelGUID == "" {
 		return
 	}
 
 	c.mu.Lock()
-	if msg.CMS > c.lastSeenCMS[msg.ChannelGUID] {
-		c.lastSeenCMS[msg.ChannelGUID] = msg.CMS
+	if msg.CMS > c.observedCMS[msg.ChannelGUID] {
+		c.observedCMS[msg.ChannelGUID] = msg.CMS
 	}
 	if msg.AuthorGUID != "" && msg.AuthorGUID != string(c.GetUserID()) {
 		if ch, ok := c.channels[msg.ChannelGUID]; ok && ch.Type == "dm" {
@@ -1079,15 +1483,24 @@ func (c *MssgsClient) enqueueIncomingMessage(msg mcpclient.Message) {
 	if c.isRecentlySent(msgID) {
 		return
 	}
+	if !useUpsert && c.recordSeenMessage(msg.ChannelGUID, msgID, msg.CMS) {
+		return
+	}
+	c.recordSeenMessage(msg.ChannelGUID, msgID, msg.CMS)
 
 	ts := time.Now()
 	if msg.CMS > 0 {
 		ts = time.UnixMilli(msg.CMS)
 	}
 
+	evtType := bridgev2.RemoteEventMessage
+	if useUpsert {
+		evtType = bridgev2.RemoteEventMessageUpsert
+	}
+
 	c.UserLogin.Bridge.QueueRemoteEvent(c.UserLogin, &simplevent.Message[mcpclient.Message]{
 		EventMeta: simplevent.EventMeta{
-			Type:         bridgev2.RemoteEventMessage,
+			Type:         evtType,
 			PortalKey:    c.makePortalKey(msg.ChannelGUID),
 			Sender:       c.makeEventSender(msg.AuthorGUID),
 			CreatePortal: true,
@@ -1099,7 +1512,88 @@ func (c *MssgsClient) enqueueIncomingMessage(msg mcpclient.Message) {
 		ConvertMessageFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data mcpclient.Message) (*bridgev2.ConvertedMessage, error) {
 			return c.convertMssgsMessage(ctx, portal, intent, data)
 		},
+		HandleExistingFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data mcpclient.Message) (bridgev2.UpsertResult, error) {
+			if len(existing) == 0 {
+				return bridgev2.UpsertResult{}, nil
+			}
+			newHash := computeMessageFingerprint(data)
+			if meta, ok := existing[0].Metadata.(*MessageMetadata); ok && meta != nil && (meta.ContentHash == "" || meta.ContentHash == newHash) {
+				return bridgev2.UpsertResult{}, nil
+			}
+			return bridgev2.UpsertResult{
+				SubEvents: []bridgev2.RemoteEvent{
+					&simplevent.Message[mcpclient.Message]{
+						EventMeta: simplevent.EventMeta{
+							Type:         bridgev2.RemoteEventEdit,
+							PortalKey:    portal.PortalKey,
+							Sender:       c.makeEventSender(data.AuthorGUID),
+							OnlyExisting: true,
+							Timestamp:    time.Now(),
+						},
+						TargetMessage: networkid.MessageID(data.EffectiveID()),
+						Data:          data,
+						ConvertEditFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, d mcpclient.Message) (*bridgev2.ConvertedEdit, error) {
+							return c.buildMultipartEdit(ctx, portal, intent, existing, d)
+						},
+					},
+				},
+			}, nil
+		},
+		ConvertEditFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data mcpclient.Message) (*bridgev2.ConvertedEdit, error) {
+			return c.buildMultipartEdit(ctx, portal, intent, existing, data)
+		},
 	})
+}
+
+func (c *MssgsClient) buildMultipartEdit(
+	ctx context.Context,
+	portal *bridgev2.Portal,
+	intent bridgev2.MatrixAPI,
+	existing []*database.Message,
+	data mcpclient.Message,
+) (*bridgev2.ConvertedEdit, error) {
+	if len(existing) == 0 {
+		return nil, nil
+	}
+	converted, err := c.convertMssgsMessage(ctx, portal, intent, data)
+	if err != nil || converted == nil {
+		return nil, err
+	}
+
+	existingByPart := make(map[networkid.PartID]*database.Message, len(existing))
+	for _, e := range existing {
+		existingByPart[e.PartID] = e
+	}
+
+	edit := &bridgev2.ConvertedEdit{}
+	matchedParts := make(map[networkid.PartID]bool, len(converted.Parts))
+	var added []*bridgev2.ConvertedMessagePart
+
+	for _, part := range converted.Parts {
+		if target, ok := existingByPart[part.ID]; ok {
+			matchedParts[part.ID] = true
+			edit.ModifiedParts = append(edit.ModifiedParts, part.ToEditPart(target))
+		} else {
+			added = append(added, part)
+		}
+	}
+
+	// If single-part message had an older empty PartID, fall back to updating existing[0].
+	if len(edit.ModifiedParts) == 0 && len(converted.Parts) == 1 && len(existing) == 1 {
+		matchedParts[existing[0].PartID] = true
+		edit.ModifiedParts = append(edit.ModifiedParts, converted.Parts[0].ToEditPart(existing[0]))
+		added = nil
+	}
+
+	for _, e := range existing {
+		if !matchedParts[e.PartID] {
+			edit.DeletedParts = append(edit.DeletedParts, e)
+		}
+	}
+	if len(added) > 0 {
+		edit.AddedParts = &bridgev2.ConvertedMessage{Parts: added}
+	}
+	return edit, nil
 }
 
 func (c *MssgsClient) enqueueIncomingEdit(msg mcpclient.Message) {
@@ -1118,18 +1612,7 @@ func (c *MssgsClient) enqueueIncomingEdit(msg mcpclient.Message) {
 		TargetMessage: networkid.MessageID(msgID),
 		Data:          msg,
 		ConvertEditFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data mcpclient.Message) (*bridgev2.ConvertedEdit, error) {
-			if len(existing) == 0 {
-				return nil, nil
-			}
-			converted, err := c.convertMssgsMessage(ctx, portal, intent, data)
-			if err != nil || len(converted.Parts) == 0 {
-				return nil, err
-			}
-			return &bridgev2.ConvertedEdit{
-				ModifiedParts: []*bridgev2.ConvertedEditPart{
-					converted.Parts[0].ToEditPart(existing[0]),
-				},
-			}, nil
+			return c.buildMultipartEdit(ctx, portal, intent, existing, data)
 		},
 	})
 }
@@ -1149,9 +1632,18 @@ func (c *MssgsClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) 
 		} else if meta, _ := portal.Metadata.(*PortalMetadata); meta != nil && meta.ServerName != "" {
 			name = meta.ServerName
 		}
+		members := bridgev2.ChatMemberMap{}
+		members.Set(bridgev2.ChatMember{
+			EventSender: c.makeEventSender(string(c.GetUserID())),
+			Membership:  event.MembershipJoin,
+		})
 		return &bridgev2.ChatInfo{
 			Name: ptr.Ptr(name),
 			Type: ptr.Ptr(database.RoomTypeSpace),
+			Members: &bridgev2.ChatMemberList{
+				IsFull:    false,
+				MemberMap: members,
+			},
 		}, nil
 	}
 
@@ -1228,9 +1720,9 @@ func (c *MssgsClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) 
 
 func (c *MssgsClient) fetchProfileCached(ctx context.Context, userGUID string) (*mcpclient.Profile, error) {
 	c.mu.RLock()
-	if p, ok := c.profileCache[userGUID]; ok {
+	if cp, ok := c.profileCache[userGUID]; ok && time.Since(cp.fetchedAt) < profileCacheTTL {
 		c.mu.RUnlock()
-		return p, nil
+		return cp.profile, nil
 	}
 	c.mu.RUnlock()
 
@@ -1242,7 +1734,7 @@ func (c *MssgsClient) fetchProfileCached(ctx context.Context, userGUID string) (
 		return nil, err
 	}
 	c.mu.Lock()
-	c.profileCache[userGUID] = p
+	c.profileCache[userGUID] = cachedProfile{profile: p, fetchedAt: time.Now()}
 	c.mu.Unlock()
 	return p, nil
 }
@@ -1282,19 +1774,37 @@ func (c *MssgsClient) GetUserInfo(ctx context.Context, ghost *bridgev2.Ghost) (*
 	}, nil
 }
 
-func (c *MssgsClient) GetCapabilities(_ context.Context, portal *bridgev2.Portal) *event.RoomFeatures {
-	maxFileSize := int64(25 * 1024 * 1024)
-	c.mu.RLock()
-	if c.account != nil && c.account.UploadLimitBytes > 0 {
-		maxFileSize = c.account.UploadLimitBytes
+func (c *MssgsClient) isManageableServer(serverGUID string) bool {
+	if serverGUID == "" {
+		return false
 	}
+	c.mu.RLock()
+	_, ok := c.servers[serverGUID]
 	c.mu.RUnlock()
+	return ok
+}
+
+func (c *MssgsClient) GetCapabilities(_ context.Context, portal *bridgev2.Portal) *event.RoomFeatures {
+	maxFileSize := c.currentUploadLimit()
 
 	isDM := portal != nil && portal.RoomType == database.RoomTypeDM
+	isSpace := portal != nil && (portal.RoomType == database.RoomTypeSpace || strings.HasPrefix(string(portal.ID), PortalPrefixServer))
 	isDMReq := portal != nil && strings.HasPrefix(string(portal.ID), PortalPrefixDMRequest)
 
+	if isSpace {
+		serverGUID := strings.TrimPrefix(string(portal.ID), PortalPrefixServer)
+		rf := &event.RoomFeatures{}
+		if c.isManageableServer(serverGUID) {
+			rf.State = event.StateFeatureMap{
+				event.StateRoomName.Type:   {Level: event.CapLevelFullySupported},
+				event.StateRoomAvatar.Type: {Level: event.CapLevelFullySupported},
+			}
+		}
+		return rf
+	}
+
+	// Leave ID empty so RoomFeatures.GetID() derives a content hash whenever limits or flags change.
 	rf := &event.RoomFeatures{
-		ID: "mssgs-v2",
 		Formatting: event.FormattingFeatureMap{
 			event.FmtBold:          event.CapLevelFullySupported,
 			event.FmtItalic:        event.CapLevelFullySupported,
@@ -1326,28 +1836,33 @@ func (c *MssgsClient) GetCapabilities(_ context.Context, portal *bridgev2.Portal
 				Caption:   event.CapLevelFullySupported,
 				MaxSize:   maxFileSize,
 			},
+			event.CapMsgSticker: {
+				MimeTypes: map[string]event.CapabilitySupportLevel{"image/*": event.CapLevelFullySupported},
+				MaxSize:   maxFileSize,
+			},
 		},
-		MaxTextLength:       4000,
-		LocationMessage:     event.CapLevelPartialSupport,
-		Reply:               event.CapLevelFullySupported,
-		Edit:                event.CapLevelFullySupported,
-		Delete:              event.CapLevelFullySupported,
-		Reaction:            event.CapLevelFullySupported,
-		ReactionCount:       20,
-		ReadReceipts:        true,
-		TypingNotifications: true,
-		BlockUser:           isDM && !isDMReq,
-		DeleteChat:          isDMReq,
+		MaxTextLength:        4000,
+		LocationMessage:      event.CapLevelPartialSupport,
+		Reply:                event.CapLevelFullySupported,
+		Edit:                 event.CapLevelFullySupported,
+		Delete:               event.CapLevelFullySupported,
+		Reaction:             event.CapLevelFullySupported,
+		ReactionCount:        20,
+		CustomEmojiReactions: true,
+		ReadReceipts:         true,
+		TypingNotifications:  true,
+		BlockUser:            isDM && !isDMReq,
+		DeleteChat:           isDMReq,
 	}
 	if isDMReq {
-		rf.ID = "mssgs-v2-dmreq"
 		rf.MessageRequest = &event.MessageRequestFeatures{
 			AcceptWithButton: event.CapLevelFullySupported,
 		}
-	} else if !isDM {
-		rf.ID = "mssgs-v2-channel"
-		rf.State = event.StateFeatureMap{
-			event.StateRoomName.Type: {Level: event.CapLevelPartialSupport},
+	} else if !isDM && portal != nil {
+		if meta, _ := portal.Metadata.(*PortalMetadata); meta != nil && c.isManageableServer(meta.ServerGUID) {
+			rf.State = event.StateFeatureMap{
+				event.StateRoomName.Type: {Level: event.CapLevelFullySupported},
+			}
 		}
 	}
 	return rf
@@ -1384,32 +1899,15 @@ func (c *MssgsClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 		}
 	}
 
-	switch msg.Content.MsgType {
-	case event.MsgText, event.MsgNotice, event.MsgEmote:
-		params.Content = matrixContentToMarkdown(msg.Content)
+	isSticker := msg.Event != nil && msg.Event.Type == event.EventSticker
 
-	case event.MsgLocation:
-		body := msg.Content.Body
-		if msg.Content.GeoURI != "" {
-			if body != "" {
-				body += " (" + msg.Content.GeoURI + ")"
-			} else {
-				body = msg.Content.GeoURI
-			}
-		}
-		params.Content = body
-
-	case event.MsgImage, event.MsgVideo, event.MsgAudio, event.MsgFile:
+	switch {
+	case isSticker || msg.Content.MsgType == event.MsgImage || msg.Content.MsgType == event.MsgVideo || msg.Content.MsgType == event.MsgAudio || msg.Content.MsgType == event.MsgFile:
 		data, err := c.UserLogin.Bridge.Bot.DownloadMedia(ctx, msg.Content.URL, msg.Content.File)
 		if err != nil {
 			return nil, fmt.Errorf("failed to download Matrix media: %w", err)
 		}
-		c.mu.RLock()
-		limit := int64(25 * 1024 * 1024)
-		if c.account != nil && c.account.UploadLimitBytes > 0 {
-			limit = c.account.UploadLimitBytes
-		}
-		c.mu.RUnlock()
+		limit := c.currentUploadLimit()
 		if int64(len(data)) > limit {
 			return nil, fmt.Errorf("attachment is %.1f MB, exceeding your mssgs upload limit of %.1f MB", float64(len(data))/(1024*1024), float64(limit)/(1024*1024))
 		}
@@ -1427,14 +1925,31 @@ func (c *MssgsClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 		if mimeType == "" {
 			mimeType = http.DetectContentType(data)
 		}
+		if isSticker && !strings.Contains(fileName, ".") {
+			fileName += ".png"
+		}
 		params.Attachments = []mcpclient.OutgoingAttachment{{
 			Data: base64.StdEncoding.EncodeToString(data),
 			Name: fileName,
 			Type: mimeType,
 		}}
-		if msg.Content.FileName != "" && msg.Content.Body != "" && msg.Content.Body != msg.Content.FileName {
+		if !isSticker && msg.Content.FileName != "" && msg.Content.Body != "" && msg.Content.Body != msg.Content.FileName {
 			params.Content = matrixContentToMarkdown(msg.Content)
 		}
+
+	case msg.Content.MsgType == event.MsgText || msg.Content.MsgType == event.MsgNotice || msg.Content.MsgType == event.MsgEmote:
+		params.Content = matrixContentToMarkdown(msg.Content)
+
+	case msg.Content.MsgType == event.MsgLocation:
+		body := msg.Content.Body
+		if msg.Content.GeoURI != "" {
+			if body != "" {
+				body += " (" + msg.Content.GeoURI + ")"
+			} else {
+				body = msg.Content.GeoURI
+			}
+		}
+		params.Content = body
 
 	default:
 		return nil, fmt.Errorf("unsupported Matrix message type %q", msg.Content.MsgType)
@@ -1447,17 +1962,37 @@ func (c *MssgsClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 
 	msgID := resp.MessageID
 	cms := resp.CMS
+	// If send_message succeeded without returning an explicit message_id, reconcile from read_channel
+	// instead of inventing a broken synthetic ID.
+	if msgID == "" {
+		if rc, rerr := c.mcp.ReadChannel(ctx, channelGUID, 5); rerr == nil && rc != nil {
+			selfGUID := string(c.GetUserID())
+			for i := len(rc.Messages) - 1; i >= 0; i-- {
+				cand := rc.Messages[i]
+				if cand.AuthorGUID == selfGUID && (params.Content == "" || cand.Content == params.Content) {
+					msgID = cand.EffectiveID()
+					if cms == 0 {
+						cms = cand.CMS
+					}
+					break
+				}
+			}
+		}
+	}
+	if msgID == "" {
+		return nil, fmt.Errorf("mssgs send_message succeeded but returned no message_id")
+	}
 	if cms == 0 {
 		cms = time.Now().UnixMilli()
 	}
-	if msgID == "" {
-		msgID = fmt.Sprintf("local-%d-%s", cms, msg.Event.ID)
-	}
+
 	c.markRecentlySent(msgID)
+	c.recordSeenMessage(channelGUID, msgID, cms)
 
 	c.mu.Lock()
-	if cms > c.lastSeenCMS[channelGUID] {
-		c.lastSeenCMS[channelGUID] = cms
+	c.channelActivity[channelGUID] = time.Now()
+	if cms > c.observedCMS[channelGUID] {
+		c.observedCMS[channelGUID] = cms
 	}
 	c.mu.Unlock()
 
@@ -1466,7 +2001,10 @@ func (c *MssgsClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 			ID:        networkid.MessageID(msgID),
 			SenderID:  c.GetUserID(),
 			Timestamp: time.UnixMilli(cms),
-			Metadata:  &MessageMetadata{CMS: cms},
+			Metadata: &MessageMetadata{
+				CMS:         cms,
+				ContentHash: computeMessageFingerprint(mcpclient.Message{Content: params.Content}),
+			},
 		},
 		StreamOrder: cms,
 	}, nil
@@ -1555,22 +2093,36 @@ func (c *MssgsClient) HandleMatrixReadReceipt(ctx context.Context, msg *bridgev2
 	return c.mcp.MarkChannelRead(ctx, channelGUID)
 }
 
-// --- ChatViewingNetworkAPI (enter_dm_chat / leave_dm_chat) ---
+// --- ChatViewingNetworkAPI (enter_dm_chat / leave_dm_chat + adaptive subscription boost) ---
 
 func (c *MssgsClient) HandleMatrixViewingChat(ctx context.Context, msg *bridgev2.MatrixViewingChat) error {
 	if c.mcp == nil || !c.IsLoggedIn() || !c.Main.Config.WantSyncViewingChat() {
 		return nil
 	}
 	var nextDM string
-	if msg.Portal != nil && msg.Portal.RoomType == database.RoomTypeDM && !strings.HasPrefix(string(msg.Portal.ID), PortalPrefixDMRequest) {
-		nextDM = string(msg.Portal.ID)
+	var viewedCh mcpclient.Channel
+	var hasViewedCh bool
+	if msg.Portal != nil && !strings.HasPrefix(string(msg.Portal.ID), PortalPrefixDMRequest) && !strings.HasPrefix(string(msg.Portal.ID), PortalPrefixServer) {
+		pid := string(msg.Portal.ID)
+		c.mu.RLock()
+		viewedCh, hasViewedCh = c.channels[pid]
+		c.mu.RUnlock()
+		if msg.Portal.RoomType == database.RoomTypeDM {
+			nextDM = pid
+		}
 	}
 
 	c.mu.Lock()
 	prevDM := c.viewingChannel
 	c.viewingChannel = nextDM
+	if hasViewedCh {
+		c.channelActivity[viewedCh.ChannelGUID] = time.Now()
+	}
 	c.mu.Unlock()
 
+	if hasViewedCh {
+		go c.ensureSubscribed(c.Main.br.BackgroundCtx, viewedCh)
+	}
 	if prevDM != "" && prevDM != nextDM {
 		_ = c.mcp.LeaveDMChat(ctx, prevDM)
 	}
@@ -1652,7 +2204,102 @@ func (c *MssgsClient) HandleMatrixBlockUser(ctx context.Context, msg *bridgev2.M
 	return nil
 }
 
-// --- MessageRequestAcceptingNetworkAPI & DeleteChatHandlingNetworkAPI (DM requests) ---
+// --- MessageRequestAcceptingNetworkAPI & DeleteChatHandlingNetworkAPI (seamless ReIDPortal!) ---
+
+func (c *MssgsClient) acceptDMRequestAndReID(ctx context.Context, reqID string) error {
+	c.mu.RLock()
+	req := c.dmRequests[reqID]
+	c.mu.RUnlock()
+
+	if err := c.mcp.AcceptDMRequest(ctx, reqID); err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	delete(c.dmRequests, reqID)
+	c.mu.Unlock()
+
+	// Synchronously look for the newly created DM channel (brief retry up to 3s) so we can ReIDPortal
+	// in place and preserve the exact same Beeper room without breaking the first reply!
+	sourceKey := c.makePortalKey(PortalPrefixDMRequest + reqID)
+	var newChannel *mcpclient.Channel
+pollLoop:
+	for attempt := 0; attempt < 6; attempt++ {
+		channels, err := c.mcp.ListChannels(ctx)
+		if err == nil {
+			for i := range channels {
+				ch := channels[i]
+				if ch.Type != "dm" {
+					continue
+				}
+				if req.Username != "" && strings.EqualFold(ch.Name, req.Username) {
+					newChannel = &ch
+					break
+				}
+				if req.EffectiveUserGUID() != "" {
+					if partner := c.resolveDMPartner(ctx, ch); partner == req.EffectiveUserGUID() {
+						newChannel = &ch
+						break
+					}
+				}
+			}
+		}
+		if newChannel != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			break pollLoop
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+
+	if newChannel != nil {
+		targetKey := c.makePortalKey(newChannel.ChannelGUID)
+		res, portal, err := c.UserLogin.Bridge.ReIDPortal(ctx, sourceKey, targetKey)
+		if err != nil {
+			c.UserLogin.Log.Warn().Err(err).Str("req_id", reqID).Str("channel_guid", newChannel.ChannelGUID).Msg("ReIDPortal failed after accepting DM request")
+		} else if portal != nil {
+			c.UserLogin.Log.Info().Int("reid_result", int(res)).Str("channel_guid", newChannel.ChannelGUID).Msg("Transitioned DM request portal to live DM")
+			c.mu.Lock()
+			c.channels[newChannel.ChannelGUID] = *newChannel
+			if req.EffectiveUserGUID() != "" {
+				c.dmPartnerByCh[newChannel.ChannelGUID] = req.EffectiveUserGUID()
+				c.dmChannelByPartner[req.EffectiveUserGUID()] = newChannel.ChannelGUID
+			}
+			c.mu.Unlock()
+			c.UserLogin.Bridge.QueueRemoteEvent(c.UserLogin, &simplevent.ChatInfoChange{
+				EventMeta: simplevent.EventMeta{
+					Type:         bridgev2.RemoteEventChatInfoChange,
+					PortalKey:    targetKey,
+					OnlyExisting: true,
+					Timestamp:    time.Now(),
+				},
+				ChatInfoChange: &bridgev2.ChatInfoChange{
+					ChatInfo: &bridgev2.ChatInfo{
+						MessageRequest: ptr.Ptr(false),
+						ExtraUpdates: func(_ context.Context, p *bridgev2.Portal) bool {
+							meta, _ := p.Metadata.(*PortalMetadata)
+							if meta == nil {
+								meta = &PortalMetadata{}
+								p.Metadata = meta
+							}
+							meta.ChannelType = "dm"
+							meta.DMRequestID = ""
+							meta.ChannelName = newChannel.Name
+							return true
+						},
+					},
+				},
+			})
+			c.ensureSubscribed(ctx, *newChannel)
+			return nil
+		}
+	}
+
+	go c.syncAll(c.Main.br.BackgroundCtx, false)
+	return nil
+}
 
 func (c *MssgsClient) HandleMatrixAcceptMessageRequest(ctx context.Context, msg *bridgev2.MatrixAcceptMessageRequest) error {
 	if c.mcp == nil || !c.IsLoggedIn() {
@@ -1663,11 +2310,7 @@ func (c *MssgsClient) HandleMatrixAcceptMessageRequest(ctx context.Context, msg 
 		return nil
 	}
 	reqID := strings.TrimPrefix(portalID, PortalPrefixDMRequest)
-	if err := c.mcp.AcceptDMRequest(ctx, reqID); err != nil {
-		return err
-	}
-	go c.syncAll(c.Main.br.BackgroundCtx, false)
-	return nil
+	return c.acceptDMRequestAndReID(ctx, reqID)
 }
 
 func (c *MssgsClient) HandleMatrixDeleteChat(ctx context.Context, msg *bridgev2.MatrixDeleteChat) error {
@@ -1763,34 +2406,42 @@ func (c *MssgsClient) GetContactList(ctx context.Context) ([]*bridgev2.ResolveId
 }
 
 func (c *MssgsClient) SearchUsers(ctx context.Context, query string) ([]*bridgev2.ResolveIdentifierResponse, error) {
-	contacts, err := c.GetContactList(ctx)
-	if err != nil {
-		return nil, err
+	if c.mcp == nil || !c.IsLoggedIn() {
+		return nil, fmt.Errorf("mssgs MCP server is not connected")
 	}
 	q := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(query), "@"))
-	if q == "" {
-		return contacts, nil
+
+	// Search cached friend & DM partner index first before fetching remote profiles.
+	type candidate struct {
+		guid string
+		name string
 	}
-	var matched []*bridgev2.ResolveIdentifierResponse
-	for _, item := range contacts {
-		if strings.Contains(strings.ToLower(string(item.UserID)), q) {
-			matched = append(matched, item)
+	seen := make(map[string]bool)
+	var matches []candidate
+	c.mu.RLock()
+	for uid, f := range c.friendsByGUID {
+		if q == "" || strings.Contains(strings.ToLower(f.Username), q) || strings.Contains(strings.ToLower(f.DisplayName), q) || strings.Contains(strings.ToLower(uid), q) {
+			seen[uid] = true
+			matches = append(matches, candidate{guid: uid, name: firstNonEmpty(f.DisplayName, f.Username)})
+		}
+	}
+	for chGUID, pGUID := range c.dmPartnerByCh {
+		if seen[pGUID] {
 			continue
 		}
-		if item.UserInfo != nil {
-			if item.UserInfo.Name != nil && strings.Contains(strings.ToLower(*item.UserInfo.Name), q) {
-				matched = append(matched, item)
-				continue
-			}
-			for _, ident := range item.UserInfo.Identifiers {
-				if strings.Contains(strings.ToLower(ident), q) {
-					matched = append(matched, item)
-					break
-				}
-			}
+		name := c.channels[chGUID].Name
+		if q == "" || strings.Contains(strings.ToLower(name), q) || strings.Contains(strings.ToLower(pGUID), q) {
+			seen[pGUID] = true
+			matches = append(matches, candidate{guid: pGUID, name: name})
 		}
 	}
-	return matched, nil
+	c.mu.RUnlock()
+
+	out := make([]*bridgev2.ResolveIdentifierResponse, 0, len(matches))
+	for _, m := range matches {
+		out = append(out, c.buildContactResponse(ctx, m.guid, m.name, true))
+	}
+	return out, nil
 }
 
 func (c *MssgsClient) ResolveIdentifier(ctx context.Context, identifier string, createChat bool) (*bridgev2.ResolveIdentifierResponse, error) {
@@ -1821,7 +2472,6 @@ func (c *MssgsClient) ResolveIdentifier(ctx context.Context, identifier string, 
 	}
 	c.mu.RUnlock()
 
-	// Try direct profile lookup by user_guid if not in local maps.
 	if matchedGUID == "" {
 		if p, err := c.fetchProfileCached(ctx, clean); err == nil && p != nil && p.UserGUID != "" {
 			matchedGUID = p.UserGUID
@@ -1834,7 +2484,7 @@ func (c *MssgsClient) ResolveIdentifier(ctx context.Context, identifier string, 
 
 	resp := c.buildContactResponse(ctx, matchedGUID, matchedName, true)
 	if createChat && resp.Chat == nil {
-		return nil, fmt.Errorf("no existing mssgs DM channel found with %q — open the DM once in mssgs desktop (with Access all DMs enabled) to bridge it", identifier)
+		return nil, fmt.Errorf("no existing mssgs DM channel found with %q — start the DM once in mssgs desktop (with Access all DMs enabled) to bridge it", identifier)
 	}
 	return resp, nil
 }
@@ -1847,52 +2497,122 @@ func (c *MssgsClient) CreateChatWithGhost(ctx context.Context, ghost *bridgev2.G
 	return resp.Chat, nil
 }
 
-// --- RoomNameHandlingNetworkAPI (update_channel for managed servers) ---
+// --- RoomNameHandlingNetworkAPI & RoomAvatarHandlingNetworkAPI ---
 
 func (c *MssgsClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.MatrixRoomName) (bool, error) {
 	if c.mcp == nil || !c.IsLoggedIn() {
 		return false, fmt.Errorf("mssgs MCP server is not connected")
 	}
-	meta, _ := msg.Portal.Metadata.(*PortalMetadata)
-	if meta == nil || meta.ServerGUID == "" || meta.ChannelType == "dm" {
-		return false, fmt.Errorf("renaming is only supported on managed mssgs server channels")
+	portalID := string(msg.Portal.ID)
+	if strings.HasPrefix(portalID, PortalPrefixServer) {
+		serverGUID := strings.TrimPrefix(portalID, PortalPrefixServer)
+		if !c.isManageableServer(serverGUID) {
+			return false, fmt.Errorf("you do not have permission to rename this mssgs server")
+		}
+		newName := strings.TrimSpace(msg.Content.Name)
+		if newName == "" {
+			return false, fmt.Errorf("server name cannot be empty")
+		}
+		if err := c.mcp.UpdateServer(ctx, serverGUID, newName); err != nil {
+			return false, err
+		}
+		msg.Portal.Name = newName
+		msg.Portal.NameSet = true
+		return true, nil
 	}
-	newName := strings.TrimPrefix(strings.TrimSpace(msg.Content.Name), "#")
+
+	meta, _ := msg.Portal.Metadata.(*PortalMetadata)
+	if meta == nil || meta.ServerGUID == "" || meta.ChannelType == "dm" || meta.ChannelType == "dm_request" || !c.isManageableServer(meta.ServerGUID) {
+		return false, fmt.Errorf("renaming is only supported on manageable mssgs server channels")
+	}
+	newName := strings.TrimSpace(msg.Content.Name)
+	if meta.ServerName != "" {
+		newName = strings.TrimSuffix(newName, " ("+meta.ServerName+")")
+	}
+	newName = strings.TrimSpace(strings.TrimPrefix(newName, "#"))
 	if newName == "" {
 		return false, fmt.Errorf("channel name cannot be empty")
 	}
-	if err := c.mcp.UpdateChannel(ctx, meta.ServerGUID, string(msg.Portal.ID), newName); err != nil {
+	if err := c.mcp.UpdateChannel(ctx, meta.ServerGUID, portalID, newName); err != nil {
 		return false, err
 	}
-	msg.Portal.Name = "#" + newName
-	msg.Portal.NameSet = true
 	meta.ChannelName = newName
+	msg.Portal.Name = c.formatChannelDisplayName(mcpclient.Channel{
+		Name:       newName,
+		ServerName: meta.ServerName,
+		Type:       meta.ChannelType,
+	})
+	msg.Portal.NameSet = true
 	return true, nil
 }
 
-// --- MediaResolvingNetworkAPI & ViewLimitedMediaHandlingNetworkAPI (one-view attachments) ---
+func (c *MssgsClient) HandleMatrixRoomAvatar(ctx context.Context, msg *bridgev2.MatrixRoomAvatar) (bool, error) {
+	if c.mcp == nil || !c.IsLoggedIn() {
+		return false, fmt.Errorf("mssgs MCP server is not connected")
+	}
+	portalID := string(msg.Portal.ID)
+	if !strings.HasPrefix(portalID, PortalPrefixServer) {
+		return false, fmt.Errorf("avatar changes are only supported on manageable mssgs server spaces")
+	}
+	serverGUID := strings.TrimPrefix(portalID, PortalPrefixServer)
+	if !c.isManageableServer(serverGUID) {
+		return false, fmt.Errorf("you do not have permission to change this mssgs server icon")
+	}
+	if msg.Content.URL == "" {
+		return false, fmt.Errorf("removing server icon is not supported")
+	}
+	data, err := c.UserLogin.Bridge.Bot.DownloadMedia(ctx, msg.Content.URL, nil)
+	if err != nil {
+		return false, fmt.Errorf("failed to download Matrix avatar: %w", err)
+	}
+	if err := c.mcp.SetServerIcon(ctx, serverGUID, base64.StdEncoding.EncodeToString(data)); err != nil {
+		return false, err
+	}
+	msg.Portal.AvatarMXC = msg.Content.URL
+	msg.Portal.AvatarSet = true
+	return true, nil
+}
 
-func (c *MssgsClient) ResolveMedia(ctx context.Context, portal *bridgev2.Portal, msg *database.Message, unresolvedMedia jsontext.Value) (*bridgev2.ResolvedMedia, error) {
+// --- MediaResolvingNetworkAPI & ViewLimitedMediaHandlingNetworkAPI (hardened!) ---
+
+func (c *MssgsClient) ResolveMedia(ctx context.Context, portal *bridgev2.Portal, msg *database.Message, _ jsontext.Value) (*bridgev2.ResolvedMedia, error) {
 	if c.mcp == nil || !c.IsLoggedIn() {
 		return nil, fmt.Errorf("mssgs MCP server is not connected")
 	}
-	var payload struct {
-		ChannelGUID string `json:"channel_guid"`
-		MessageID   string `json:"message_id"`
+	if portal == nil || msg == nil {
+		return nil, fmt.Errorf("missing portal or message")
 	}
-	_ = json.Unmarshal(unresolvedMedia, &payload)
-	if payload.ChannelGUID == "" {
-		payload.ChannelGUID = string(portal.ID)
+	// P0 hardening: always derive channel/message IDs from DB records and verify ownership + view-once flag.
+	if msg.Room.Receiver != "" && msg.Room.Receiver != c.UserLogin.ID {
+		return nil, fmt.Errorf("message does not belong to this login")
 	}
-	if payload.MessageID == "" {
-		payload.MessageID = string(msg.ID)
+	meta, _ := msg.Metadata.(*MessageMetadata)
+	if meta == nil || !meta.IsOneView {
+		return nil, fmt.Errorf("message is not a view-once attachment")
+	}
+	if meta.OneViewOpened {
+		return nil, fmt.Errorf("view-once attachment has already been opened")
 	}
 
-	res, err := c.mcp.OpenOneViewAttachment(ctx, payload.ChannelGUID, payload.MessageID)
+	channelGUID := string(portal.ID)
+	messageID := string(msg.ID)
+	res, err := c.mcp.OpenOneViewAttachment(ctx, channelGUID, messageID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open mssgs view-once attachment: %w", err)
 	}
-	data, err := os.ReadFile(res.EffectivePath())
+
+	filePath := res.EffectivePath()
+	linfo, err := os.Lstat(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to stat downloaded view-once file: %w", err)
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing to read non-regular view-once file path")
+	}
+	if linfo.Size() > maxOneViewFileBytes {
+		return nil, fmt.Errorf("view-once file exceeds maximum size (%d bytes)", maxOneViewFileBytes)
+	}
+	data, err := os.ReadFile(filePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read downloaded view-once file: %w", err)
 	}
@@ -1901,7 +2621,7 @@ func (c *MssgsClient) ResolveMedia(ctx context.Context, portal *bridgev2.Portal,
 	if mimeType == "" || mimeType == "application/octet-stream" {
 		mimeType = http.DetectContentType(data)
 	}
-	fileName := firstNonEmpty(res.FileName, res.Name, filepath.Base(res.EffectivePath()))
+	fileName := firstNonEmpty(res.FileName, res.Name, filepath.Base(filePath))
 	if fileName == "" || fileName == "." {
 		fileName = "view-once"
 	}
@@ -1929,9 +2649,8 @@ func (c *MssgsClient) ResolveMedia(ctx context.Context, portal *bridgev2.Portal,
 		info.Height = h
 	}
 
-	if meta, ok := msg.Metadata.(*MessageMetadata); ok && meta != nil {
-		meta.OneViewOpened = true
-	}
+	meta.OneViewOpened = true
+	_ = c.UserLogin.Bridge.DB.Message.Update(ctx, msg)
 
 	return &bridgev2.ResolvedMedia{
 		Edit: &bridgev2.ConvertedEditPart{
@@ -1954,15 +2673,19 @@ func (c *MssgsClient) ResolveMedia(ctx context.Context, portal *bridgev2.Portal,
 }
 
 func (c *MssgsClient) HandleMatrixViewLimitedMedia(ctx context.Context, msg *bridgev2.MatrixViewLimitedMedia) error {
-	if c.mcp == nil || !c.IsLoggedIn() {
+	if c.mcp == nil || !c.IsLoggedIn() || msg == nil || msg.Message == nil {
 		return nil
 	}
-	if meta, ok := msg.Message.Metadata.(*MessageMetadata); ok && meta != nil && meta.OneViewOpened {
+	meta, _ := msg.Message.Metadata.(*MessageMetadata)
+	if meta == nil || !meta.IsOneView || meta.OneViewOpened {
 		return nil
 	}
-	// If the media wasn't already opened via ResolveMedia, mark it opened on mssgs now.
-	_, err := c.mcp.OpenOneViewAttachment(ctx, string(msg.Portal.ID), string(msg.Message.ID))
-	return err
+	if _, err := c.mcp.OpenOneViewAttachment(ctx, string(msg.Portal.ID), string(msg.Message.ID)); err != nil {
+		return err
+	}
+	meta.OneViewOpened = true
+	_ = c.UserLogin.Bridge.DB.Message.Update(ctx, msg.Message)
+	return nil
 }
 
 // --- Backfill ---
@@ -1980,12 +2703,15 @@ func (c *MssgsClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 		return &bridgev2.FetchMessagesResponse{HasMore: false, Forward: params.Forward}, nil
 	}
 
-	limit := params.Count
-	if limit <= 0 || limit > 200 {
-		limit = c.Main.Config.BackfillLimit
-	}
+	limit := c.Main.Config.BackfillLimit
 	if limit <= 0 {
 		limit = 50
+	}
+	if params.Count > 0 && params.Count < limit {
+		limit = params.Count
+	}
+	if limit > 200 {
+		limit = 200
 	}
 
 	resp, err := c.mcp.ReadChannel(ctx, portalID, limit)
@@ -2007,8 +2733,13 @@ func (c *MssgsClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 		}
 	}
 
+	msgs := slices.Clone(resp.Messages)
+	slices.SortStableFunc(msgs, func(a, b mcpclient.Message) int {
+		return cmp.Compare(a.CMS, b.CMS)
+	})
+
 	var out []*bridgev2.BackfillMessage
-	for _, msg := range resp.Messages {
+	for _, msg := range msgs {
 		if anchorCMS > 0 {
 			if params.Forward && msg.CMS <= anchorCMS {
 				continue
@@ -2038,16 +2769,38 @@ func (c *MssgsClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 		if msg.CMS > 0 {
 			ts = time.UnixMilli(msg.CMS)
 		}
+		var bfReactions []*bridgev2.BackfillReaction
+		for _, r := range msg.Reactions {
+			if r.Emoji == "" {
+				continue
+			}
+			emoji := variationselector.FullyQualify(r.Emoji)
+			for _, uid := range r.EffectiveUsers() {
+				if uid == "" {
+					continue
+				}
+				bfReactions = append(bfReactions, &bridgev2.BackfillReaction{
+					Sender:  c.makeEventSender(uid),
+					EmojiID: networkid.EmojiID(emoji),
+					Emoji:   emoji,
+				})
+			}
+		}
 		out = append(out, &bridgev2.BackfillMessage{
 			ConvertedMessage: converted,
 			Sender:           sender,
 			ID:               networkid.MessageID(msg.EffectiveID()),
 			Timestamp:        ts,
 			StreamOrder:      msg.CMS,
+			Reactions:        bfReactions,
 		})
+		c.recordSeenMessage(portalID, msg.EffectiveID(), msg.CMS)
 		c.mu.Lock()
-		if msg.CMS > c.lastSeenCMS[portalID] {
-			c.lastSeenCMS[portalID] = msg.CMS
+		if msg.CMS > c.reconciledCMS[portalID] && !resp.Stale {
+			c.reconciledCMS[portalID] = msg.CMS
+		}
+		if msg.CMS > c.observedCMS[portalID] {
+			c.observedCMS[portalID] = msg.CMS
 		}
 		c.mu.Unlock()
 	}

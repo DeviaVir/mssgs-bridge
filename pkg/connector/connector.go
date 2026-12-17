@@ -137,6 +137,7 @@ func (m *MssgsConnector) GetCapabilities() *bridgev2.NetworkGeneralCapabilities 
 				ContactList:    true,
 				Search:         true,
 			},
+			ImagePackImport: true,
 		},
 	}
 }
@@ -146,7 +147,7 @@ func (m *MssgsConnector) GetConfig() (example string, data any, upgrader configu
 }
 
 func (m *MssgsConnector) GetBridgeInfoVersion() (info, capabilities int) {
-	return 2, 2
+	return 3, 3
 }
 
 func (m *MssgsConnector) ValidateUserID(id networkid.UserID) bool {

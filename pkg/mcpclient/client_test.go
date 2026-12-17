@@ -19,6 +19,7 @@ func TestClientCallsAndParsing(t *testing.T) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			fmt.Fprint(w, ": connected\n\n")
 			fmt.Fprint(w, `data: {"jsonrpc":"2.0","method":"notifications/mssgs/message","params":{"id":"m1","channel_guid":"ch1","author_guid":"u2","content":"hi","cms":1700000000000}}`+"\n\n")
+			fmt.Fprint(w, `data: {"jsonrpc":"2.0","method":"notifications/mssgs/reaction","params":{"channel_guid":"ch1","message_id":"m1","user_guid":"u2","emoji":"🔥"}}`+"\n\n")
 			fmt.Fprint(w, `data: {"jsonrpc":"2.0","method":"notifications/mssgs/call","params":{"channel_guid":"ch1","state":"ringing","caller_name":"bob"}}`+"\n\n")
 			return
 		}
@@ -31,19 +32,26 @@ func TestClientCallsAndParsing(t *testing.T) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
 		var params struct {
 			Name      string         `json:"name"`
 			Arguments map[string]any `json:"arguments"`
 		}
 		_ = json.Unmarshal(req.Params, &params)
 
+		// Test multiline SSE response with JSON-RPC ID matching on get_account.
+		if params.Name == "get_account" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n")
+			fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":%d,\n", req.ID)
+			fmt.Fprint(w, "data: \"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"account\\\":{\\\"user_guid\\\":\\\"u1\\\",\\\"username\\\":\\\"alice\\\",\\\"upload_limit_bytes\\\":26214400}}\"}]}}\n\n")
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
 		var payload string
 		switch params.Name {
-		case "get_account":
-			payload = `{"account":{"user_guid":"u1","username":"alice","upload_limit_bytes":26214400}}`
 		case "read_channel":
-			payload = `{"channel_guid":"ch1","newest_cms":1700000000001,"channel_latest_cms":1700000000001,"stale":false,"messages":[{"id":"m1","channel_guid":"ch1","author_guid":"u2","author":"bob","content":"hello","cms":1700000000001,"reply_to":"m0","attachments":["/static/a.png",{"url":"/static/b.jpg","name":"b.jpg","onetime_view":true}]}]}`
+			payload = `{"channel_guid":"ch1","newest_cms":1700000000001,"channel_latest_cms":1700000000001,"stale":false,"messages":[{"id":"m1","channel_guid":"ch1","author_guid":"u2","author":"bob","content":"hello","cms":1700000000001,"reply_to":"m0","reactions":{"👍":["u1","u2"]},"attachments":["/static/a.png",{"url":"/static/b.jpg","name":"b.jpg","onetime_view":true}]}]}`
 		case "send_message", "reply_message":
 			payload = `{"message_id":"m2","cms":1700000000002}`
 		case "list_mutes":
@@ -54,6 +62,16 @@ func TestClientCallsAndParsing(t *testing.T) {
 			payload = `{"requests":[{"request_id":"req1","user_guid":"u3","username":"charlie","display_name":"Charlie"}]}`
 		case "open_one_view_attachment":
 			payload = `{"file_path":"/tmp/oneview.jpg","mime_type":"image/jpeg","filename":"oneview.jpg"}`
+		case "list_pinned_messages":
+			payload = `{"channel_guid":"ch1","messages":[{"id":"m1","content":"pinned!"}]}`
+		case "list_custom_emojis":
+			payload = `{"emojis":[{"name":"party","image_url":"/static/emojis/party.png"}]}`
+		case "list_stickers":
+			payload = `{"stickers":[{"id":"st1","name":"wave","file_path":"/tmp/wave.png"}]}`
+		case "list_story_users":
+			payload = `{"users":[{"user_guid":"u2","username":"bob","display_name":"Bob"}]}`
+		case "search_messages":
+			payload = `{"hits":[{"message_id":"m1","channel_guid":"ch1","channel_name":"general","author":"bob","snippet":"«hello»"}]}`
 		default:
 			payload = `{}`
 		}
@@ -89,6 +107,9 @@ func TestClientCallsAndParsing(t *testing.T) {
 	if m.ReplyTo == nil || m.ReplyTo.ID != "m0" {
 		t.Fatalf("unexpected reply_to: %+v", m.ReplyTo)
 	}
+	if len(m.Reactions) != 1 || m.Reactions[0].Emoji != "👍" || len(m.Reactions[0].EffectiveUsers()) != 2 {
+		t.Fatalf("unexpected reactions: %+v", m.Reactions)
+	}
 	if len(m.Attachments) != 2 || m.Attachments[0].URL != "/static/a.png" || !m.Attachments[1].OnetimeView {
 		t.Fatalf("unexpected attachments: %+v", m.Attachments)
 	}
@@ -121,11 +142,48 @@ func TestClientCallsAndParsing(t *testing.T) {
 		t.Fatalf("unexpected one-view result: %+v, err=%v", ov, err)
 	}
 
+	pins, err := cli.ListPinnedMessages(ctx, "ch1")
+	if err != nil || len(pins) != 1 || pins[0].EffectiveID() != "m1" {
+		t.Fatalf("unexpected pins: %+v, err=%v", pins, err)
+	}
+
+	emojis, err := cli.ListCustomEmojis(ctx, "s1")
+	if err != nil || len(emojis) != 1 || emojis[0].Name != "party" {
+		t.Fatalf("unexpected emojis: %+v, err=%v", emojis, err)
+	}
+
+	stickers, err := cli.ListStickers(ctx)
+	if err != nil || len(stickers) != 1 || stickers[0].EffectiveName() != "wave" {
+		t.Fatalf("unexpected stickers: %+v, err=%v", stickers, err)
+	}
+
+	storyUsers, err := cli.ListStoryUsers(ctx)
+	if err != nil || len(storyUsers) != 1 || storyUsers[0].Username != "bob" {
+		t.Fatalf("unexpected story users: %+v, err=%v", storyUsers, err)
+	}
+
+	hits, err := cli.SearchMessages(ctx, "hello", "s1", "ch1", 5)
+	if err != nil || len(hits) != 1 || hits[0].MessageID != "m1" {
+		t.Fatalf("unexpected search hits: %+v, err=%v", hits, err)
+	}
+
 	var methods []string
 	_ = cli.StreamSSE(ctx, func(method string, params json.RawMessage) {
 		methods = append(methods, method)
 	})
-	if len(methods) != 2 || methods[0] != "notifications/mssgs/message" || methods[1] != "notifications/mssgs/call" {
+	if len(methods) != 3 || methods[0] != "notifications/mssgs/message" || methods[1] != "notifications/mssgs/reaction" || methods[2] != "notifications/mssgs/call" {
 		t.Fatalf("unexpected SSE methods: %v", methods)
+	}
+}
+
+func TestClientRejectsRedirects(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://evil.example/steal", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	cli := New(srv.URL, "secret-token")
+	if _, err := cli.GetAccount(context.Background()); err == nil {
+		t.Fatal("expected error when MCP endpoint redirects")
 	}
 }

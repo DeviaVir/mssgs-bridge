@@ -33,5 +33,14 @@ jobs:
       - name: Test
         run: go test -count=1 -race -tags goolm ./...
 
-      - name: Build
-        run: go build -tags goolm -o mssgs-bridge-${{ matrix.goos }}-${{ matrix.goarch }} ./cmd/mssgs-bridge
+      - name: Build and smoke-test binary
+        run: |
+          COMMIT="${GITHUB_SHA}"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          BIN="mssgs-bridge-${{ matrix.goos }}-${{ matrix.goarch }}"
+          go build -tags goolm \
+            -ldflags "-s -w -X main.Commit=${COMMIT} -X main.BuildTime=${BUILD_TIME}" \
+            -o "${BIN}" ./cmd/mssgs-bridge
+          file "${BIN}"
+          ./"${BIN}" --version-json
+          ./"${BIN}" -e -c - | head -n 20

@@ -3,8 +3,6 @@ package connector
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"go.mau.fi/util/l10n"
@@ -65,32 +63,32 @@ func (l *MCPLogin) SubmitUserInput(ctx context.Context, input map[string]string)
 	if mcpURL == "" {
 		mcpURL = l.Main.Config.DefaultMCPURL
 	}
+	validatedURL, err := ValidateMCPURL(mcpURL, l.Main.Config.AllowedMCPHosts)
+	if err != nil {
+		return nil, err
+	}
 
 	meta := &UserLoginMetadata{
-		MCPURL: mcpURL,
+		MCPURL: validatedURL,
 	}
 
-	resolvedPath := rawToken
-	if strings.HasPrefix(resolvedPath, "~/") {
-		if home, err := os.UserHomeDir(); err == nil {
-			resolvedPath = filepath.Join(home, resolvedPath[2:])
-		}
-	}
+	resolvedPath := expandHomePath(rawToken)
 	if strings.HasPrefix(resolvedPath, "/") {
-		if info, err := os.Stat(resolvedPath); err == nil && !info.IsDir() {
-			meta.TokenFile = resolvedPath
+		validFile, err := ValidateTokenFile(resolvedPath, l.Main.Config.AllowedTokenDirs)
+		if err != nil {
+			return nil, fmt.Errorf("invalid token_file path: %w", err)
 		}
-	}
-	if meta.TokenFile == "" {
+		meta.TokenFile = validFile
+	} else {
 		meta.Token = rawToken
 	}
 
-	token, err := meta.ResolveToken()
+	token, err := meta.ResolveToken(l.Main.Config.AllowedTokenDirs)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read token: %w", err)
 	}
 
-	cli := mcpclient.New(mcpURL, token)
+	cli := mcpclient.New(validatedURL, token)
 	_ = cli.Initialize(ctx)
 	acc, err := cli.GetAccount(ctx)
 	if err != nil {

@@ -24,6 +24,15 @@ bridge_dm_requests: true
 bridge_call_notifications: true
 # Sync active chat-open viewing indicator to mssgs DMs (enter_dm_chat / leave_dm_chat).
 sync_viewing_chat: true
+# Sync mssgs pinned messages to Matrix m.room.pinned_events.
+sync_pins: true
+# Allowed hostnames for local MCP URLs submitted via login (prevents SSRF).
+allowed_mcp_hosts:
+  - 127.0.0.1
+  - localhost
+  - "::1"
+# Allowed parent directories for token_file paths submitted via login (defaults to ~/.config/mssgs-beeper when empty).
+allowed_token_dirs: []
 `
 
 type Config struct {
@@ -36,7 +45,10 @@ type Config struct {
 	IncludeServerInChannelName *bool  `yaml:"include_server_in_channel_name"`
 	BridgeDMRequests           *bool  `yaml:"bridge_dm_requests"`
 	BridgeCallNotifications    *bool  `yaml:"bridge_call_notifications"`
-	SyncViewingChat            *bool  `yaml:"sync_viewing_chat"`
+	SyncViewingChat            *bool    `yaml:"sync_viewing_chat"`
+	SyncPins                   *bool    `yaml:"sync_pins"`
+	AllowedMCPHosts            []string `yaml:"allowed_mcp_hosts"`
+	AllowedTokenDirs           []string `yaml:"allowed_token_dirs"`
 }
 
 func boolDefault(p *bool, def bool) bool {
@@ -46,11 +58,12 @@ func boolDefault(p *bool, def bool) bool {
 	return *p
 }
 
-func (c *Config) WantServerSpaces() bool           { return boolDefault(c.CreateServerSpaces, true) }
-func (c *Config) WantServerInChannelName() bool    { return boolDefault(c.IncludeServerInChannelName, true) }
-func (c *Config) WantDMRequests() bool             { return boolDefault(c.BridgeDMRequests, true) }
-func (c *Config) WantCallNotifications() bool      { return boolDefault(c.BridgeCallNotifications, true) }
-func (c *Config) WantSyncViewingChat() bool        { return boolDefault(c.SyncViewingChat, true) }
+func (c *Config) WantServerSpaces() bool        { return boolDefault(c.CreateServerSpaces, true) }
+func (c *Config) WantServerInChannelName() bool { return boolDefault(c.IncludeServerInChannelName, true) }
+func (c *Config) WantDMRequests() bool          { return boolDefault(c.BridgeDMRequests, true) }
+func (c *Config) WantCallNotifications() bool   { return boolDefault(c.BridgeCallNotifications, true) }
+func (c *Config) WantSyncViewingChat() bool     { return boolDefault(c.SyncViewingChat, true) }
+func (c *Config) WantSyncPins() bool            { return boolDefault(c.SyncPins, true) }
 
 func (c *Config) ApplyDefaults() {
 	if c.DefaultMCPURL == "" {
@@ -68,6 +81,9 @@ func (c *Config) ApplyDefaults() {
 	if c.BackfillLimit > 200 {
 		c.BackfillLimit = 200
 	}
+	if len(c.AllowedMCPHosts) == 0 {
+		c.AllowedMCPHosts = []string{"127.0.0.1", "localhost", "::1"}
+	}
 }
 
 func upgradeConfig(helper configupgrade.Helper) {
@@ -81,4 +97,7 @@ func upgradeConfig(helper configupgrade.Helper) {
 	helper.Copy(configupgrade.Bool, "bridge_dm_requests")
 	helper.Copy(configupgrade.Bool, "bridge_call_notifications")
 	helper.Copy(configupgrade.Bool, "sync_viewing_chat")
+	helper.Copy(configupgrade.Bool, "sync_pins")
+	helper.Copy(configupgrade.List, "allowed_mcp_hosts")
+	helper.Copy(configupgrade.List, "allowed_token_dirs")
 }

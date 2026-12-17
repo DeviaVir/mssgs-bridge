@@ -1,0 +1,14 @@
+[Unit]
+Description=Self-hosted Beeper bridge for mss.gs (sh-mssgs)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/mssgs-beeper
+ExecStart=%h/.local/bin/mssgs-bridge -c %h/.config/mssgs-beeper/config.yaml
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.mssgs.bridge</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/mssgs-bridge</string>
+        <string>-c</string>
+        <string>/Users/REPLACE_USER/.config/mssgs-beeper/config.yaml</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/Users/REPLACE_USER/.local/share/mssgs-beeper</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/Users/REPLACE_USER/.local/share/mssgs-beeper/logs/launchd-stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/REPLACE_USER/.local/share/mssgs-beeper/logs/launchd-stderr.log</string>
+</dict>
+</plist>
