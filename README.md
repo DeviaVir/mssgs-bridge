@@ -17,7 +17,8 @@ Because `mssgs-bridge` talks to your signed-in `mssgs` desktop app over localhos
 | Custom emojis & sticker packs | ✅ | ✅ | `StickerImportingNetworkAPI` (`list_custom_emojis`/`list_stickers`) + inline `<img data-mx-emoticon>` |
 | Pinned messages | ✅ | ✅ | `m.room.pinned_events` sync both ways + `!mssgs pin` / `unpin` / `pins` |
 | Images, video, audio, files, stickers | ✅ | ✅ | Base64 upload up to account limit; PNG/JPEG/GIF/WebP dimensions decoded |
-| View-once (`onetime_view`) media | — | ✅ | Beeper `resolve_media` + `view_limited_media` (opened once, only on tap) |
+| View-once (`onetime_view`) media | — | ✅ | Beeper `resolve_media` + `view_limited_media` (opened once, only on tap); the local copy is deleted after upload |
+| Disappearing messages | — | ✅ | Bridged as a notice to open them in `mssgs`; set `bridge_disappearing_messages` to bridge their content. Removed when `mssgs` deletes them |
 | Embed cards & link previews | — | ✅ | Bot/webhook cards + `BeeperLinkPreviews` via `get_message` |
 | Shared locations | ✅ | ✅ | Native `m.location` (`geo:lat,lon`) |
 | `@mentions` | ✅ | ✅ | `mention_user` outbound + `m.mentions` inbound |
