@@ -199,7 +199,7 @@ func (c *Client) Initialize(ctx context.Context) error {
 		"capabilities":    map[string]any{},
 		"clientInfo": map[string]any{
 			"name":    "mssgs-bridge",
-			"version": "0.3.0",
+			"version": "0.3.1",
 		},
 	})
 	return err

@@ -73,6 +73,9 @@ type MssgsClient struct {
 	bridgeOwnedSubs    map[string]bool
 	channelActivity    map[string]time.Time
 	recentlySent       map[string]time.Time
+	recentlySentCMS    map[string]time.Time
+	inflightSends      map[string][]*inflightSend
+	recentlyEdited     map[string]recentEdit
 	lastMarkRead       map[string]time.Time
 	profileCache       map[string]cachedProfile
 	customEmojis       map[string]map[string]mcpclient.CustomEmoji
@@ -134,6 +137,9 @@ func NewMssgsClient(main *MssgsConnector, login *bridgev2.UserLogin, meta *UserL
 		bridgeOwnedSubs:    make(map[string]bool),
 		channelActivity:    make(map[string]time.Time),
 		recentlySent:       make(map[string]time.Time),
+		recentlySentCMS:    make(map[string]time.Time),
+		inflightSends:      make(map[string][]*inflightSend),
+		recentlyEdited:     make(map[string]recentEdit),
 		lastMarkRead:       make(map[string]time.Time),
 		profileCache:       make(map[string]cachedProfile),
 		customEmojis:       make(map[string]map[string]mcpclient.CustomEmoji),
@@ -1246,6 +1252,7 @@ func (c *MssgsClient) handleSSENotification(ctx context.Context, method string, 
 				TargetMessage: networkid.MessageID(msg.EffectiveID()),
 			})
 		case msg.Edited || kind == "edit" || kind == "edited" || kind == "message_edited" || kind == "update":
+			c.enqueueMessageReactions(msg)
 			c.enqueueIncomingEdit(msg)
 		default:
 			c.enqueueIncomingMessage(msg, false)
@@ -1381,6 +1388,44 @@ func (c *MssgsClient) handleSSENotification(ctx context.Context, method string, 
 	}
 }
 
+type inflightSend struct {
+	channelGUID    string
+	content        string
+	hasAttachments bool
+	startedAt      time.Time
+	matchedCh      chan mcpclient.Message
+}
+
+type recentEdit struct {
+	contentHash string
+	at          time.Time
+}
+
+func isHexGUID(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// isNonCanonicalSendID reports whether an ID returned by mssgs send_message is a
+// transport/temp identifier rather than the canonical event ID emitted by read_channel
+// and ws:message_create (e.g. mssgs v17 returns a 64-char hex guid from SEND_MESSAGE
+// while read_channel/SSE use l01ZZ... / evtZZ... message IDs).
+func isNonCanonicalSendID(s string) bool {
+	return s == "" || isHexGUID(s) || strings.HasPrefix(s, "local-api-")
+}
+
+func sentCMSKey(channelGUID string, cms int64) string {
+	return fmt.Sprintf("%s:%d", channelGUID, cms)
+}
+
 func (c *MssgsClient) markRecentlySent(msgID string) {
 	if msgID == "" {
 		return
@@ -1396,6 +1441,21 @@ func (c *MssgsClient) markRecentlySent(msgID string) {
 	}
 }
 
+func (c *MssgsClient) markRecentlySentCMS(channelGUID string, cms int64) {
+	if channelGUID == "" || cms <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	c.recentlySentCMS[sentCMSKey(channelGUID, cms)] = now
+	for k, ts := range c.recentlySentCMS {
+		if now.Sub(ts) > 2*time.Minute {
+			delete(c.recentlySentCMS, k)
+		}
+	}
+}
+
 func (c *MssgsClient) isRecentlySent(msgID string) bool {
 	if msgID == "" {
 		return false
@@ -1404,6 +1464,104 @@ func (c *MssgsClient) isRecentlySent(msgID string) bool {
 	ts, ok := c.recentlySent[msgID]
 	c.mu.RUnlock()
 	return ok && time.Since(ts) < 2*time.Minute
+}
+
+func (c *MssgsClient) isRecentlySentCMS(channelGUID string, cms int64) bool {
+	if channelGUID == "" || cms <= 0 {
+		return false
+	}
+	c.mu.RLock()
+	ts, ok := c.recentlySentCMS[sentCMSKey(channelGUID, cms)]
+	c.mu.RUnlock()
+	return ok && time.Since(ts) < 2*time.Minute
+}
+
+func (c *MssgsClient) registerInflightSend(w *inflightSend) {
+	c.mu.Lock()
+	c.inflightSends[w.channelGUID] = append(c.inflightSends[w.channelGUID], w)
+	c.mu.Unlock()
+}
+
+func (c *MssgsClient) unregisterInflightSend(w *inflightSend) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	list := c.inflightSends[w.channelGUID]
+	out := list[:0]
+	for _, item := range list {
+		if item != w {
+			out = append(out, item)
+		}
+	}
+	if len(out) == 0 {
+		delete(c.inflightSends, w.channelGUID)
+	} else {
+		c.inflightSends[w.channelGUID] = out
+	}
+}
+
+// matchInflightSend checks whether an incoming self-authored SSE create event corresponds
+// to an outbound HandleMatrixMessage call currently in flight for the same channel.
+// When it carries a canonical message ID, the message is forwarded to the waiter so
+// HandleMatrixMessage persists the canonical ID in bridgev2's database.
+func (c *MssgsClient) matchInflightSend(msg mcpclient.Message) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	list := c.inflightSends[msg.ChannelGUID]
+	if len(list) == 0 {
+		return false
+	}
+	now := time.Now()
+	for _, w := range list {
+		if now.Sub(w.startedAt) > 30*time.Second {
+			continue
+		}
+		contentMatch := w.content == msg.Content
+		if !contentMatch && w.hasAttachments && w.content == "" && strings.TrimSpace(msg.Content) == "" {
+			contentMatch = true
+		}
+		if !contentMatch {
+			continue
+		}
+		if msg.CMS > 0 {
+			c.recentlySentCMS[sentCMSKey(msg.ChannelGUID, msg.CMS)] = now
+		}
+		if id := msg.EffectiveID(); id != "" {
+			c.recentlySent[id] = now
+			if !isNonCanonicalSendID(id) {
+				select {
+				case w.matchedCh <- msg:
+				default:
+				}
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (c *MssgsClient) markRecentlyEdited(msgID, contentHash string) {
+	if msgID == "" || contentHash == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	c.recentlyEdited[msgID] = recentEdit{contentHash: contentHash, at: now}
+	for id, rec := range c.recentlyEdited {
+		if now.Sub(rec.at) > 2*time.Minute {
+			delete(c.recentlyEdited, id)
+		}
+	}
+}
+
+func (c *MssgsClient) isRecentlyEditedWithHash(msgID, contentHash string) bool {
+	if msgID == "" || contentHash == "" {
+		return false
+	}
+	c.mu.RLock()
+	rec, ok := c.recentlyEdited[msgID]
+	c.mu.RUnlock()
+	return ok && rec.contentHash == contentHash && time.Since(rec.at) < 2*time.Minute
 }
 
 func (c *MssgsClient) recordSeenMessage(channelGUID, msgID string, cms int64) bool {
@@ -1480,7 +1638,19 @@ func (c *MssgsClient) enqueueIncomingMessage(msg mcpclient.Message, useUpsert bo
 	}
 	c.mu.Unlock()
 
+	selfGUID := string(c.GetUserID())
+	isSelf := msg.AuthorGUID != "" && msg.AuthorGUID == selfGUID
+
 	if c.isRecentlySent(msgID) {
+		return
+	}
+	if isSelf && c.isRecentlySentCMS(msg.ChannelGUID, msg.CMS) {
+		c.markRecentlySent(msgID)
+		c.recordSeenMessage(msg.ChannelGUID, msgID, msg.CMS)
+		return
+	}
+	if isSelf && c.matchInflightSend(msg) {
+		c.recordSeenMessage(msg.ChannelGUID, msgID, msg.CMS)
 		return
 	}
 	if !useUpsert && c.recordSeenMessage(msg.ChannelGUID, msgID, msg.CMS) {
@@ -1553,11 +1723,25 @@ func (c *MssgsClient) buildMultipartEdit(
 	data mcpclient.Message,
 ) (*bridgev2.ConvertedEdit, error) {
 	if len(existing) == 0 {
-		return nil, nil
+		return nil, bridgev2.ErrIgnoringRemoteEvent
 	}
+	// Ignore server-side message_update events that did not change user-visible content
+	// (e.g. URL link-preview embed unfurls, reaction counts, or pin toggles) so Beeper
+	// does not stamp "Edited" on untouched messages.
+	newHash := computeMessageFingerprint(data)
+	if c.isRecentlyEditedWithHash(data.EffectiveID(), newHash) {
+		return nil, bridgev2.ErrIgnoringRemoteEvent
+	}
+	if meta, ok := existing[0].Metadata.(*MessageMetadata); ok && meta != nil && meta.ContentHash != "" && meta.ContentHash == newHash {
+		return nil, bridgev2.ErrIgnoringRemoteEvent
+	}
+
 	converted, err := c.convertMssgsMessage(ctx, portal, intent, data)
-	if err != nil || converted == nil {
+	if err != nil {
 		return nil, err
+	}
+	if converted == nil || len(converted.Parts) == 0 {
+		return nil, bridgev2.ErrIgnoringRemoteEvent
 	}
 
 	existingByPart := make(map[networkid.PartID]*database.Message, len(existing))
@@ -1955,29 +2139,83 @@ func (c *MssgsClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 		return nil, fmt.Errorf("unsupported Matrix message type %q", msg.Content.MsgType)
 	}
 
+	inflight := &inflightSend{
+		channelGUID:    channelGUID,
+		content:        params.Content,
+		hasAttachments: len(params.Attachments) > 0,
+		startedAt:      time.Now(),
+		matchedCh:      make(chan mcpclient.Message, 1),
+	}
+	c.registerInflightSend(inflight)
+	defer c.unregisterInflightSend(inflight)
+
 	resp, err := c.mcp.SendMessage(ctx, params)
 	if err != nil {
 		return nil, err
 	}
 
-	msgID := resp.MessageID
+	rawID := resp.MessageID
 	cms := resp.CMS
-	// If send_message succeeded without returning an explicit message_id, reconcile from read_channel
-	// instead of inventing a broken synthetic ID.
-	if msgID == "" {
-		if rc, rerr := c.mcp.ReadChannel(ctx, channelGUID, 5); rerr == nil && rc != nil {
+	c.markRecentlySent(rawID)
+	c.markRecentlySentCMS(channelGUID, cms)
+
+	// mssgs send_message may return a 64-char hex guid (or local-api-* temp id) while
+	// ws:message_create / read_channel / edit / delete / react use the canonical event ID
+	// (e.g. l01ZZ...). Capture the canonical ID from the matching SSE event or read_channel
+	// so bridgev2 stores the real ID and never duplicates the self-echo.
+	var canonicalMsg *mcpclient.Message
+	if isNonCanonicalSendID(rawID) {
+		select {
+		case m := <-inflight.matchedCh:
+			canonicalMsg = &m
+		case <-time.After(900 * time.Millisecond):
+		case <-ctx.Done():
+		}
+
+		if canonicalMsg == nil {
 			selfGUID := string(c.GetUserID())
-			for i := len(rc.Messages) - 1; i >= 0; i-- {
-				cand := rc.Messages[i]
-				if cand.AuthorGUID == selfGUID && (params.Content == "" || cand.Content == params.Content) {
-					msgID = cand.EffectiveID()
-					if cms == 0 {
-						cms = cand.CMS
+			for attempt := 0; attempt < 2 && canonicalMsg == nil; attempt++ {
+				if attempt > 0 {
+					select {
+					case m := <-inflight.matchedCh:
+						canonicalMsg = &m
+						continue
+					case <-time.After(250 * time.Millisecond):
+					case <-ctx.Done():
+						break
 					}
-					break
+				}
+				if rc, rerr := c.mcp.ReadChannel(ctx, channelGUID, 10); rerr == nil && rc != nil {
+					for i := len(rc.Messages) - 1; i >= 0; i-- {
+						cand := rc.Messages[i]
+						if cand.AuthorGUID != selfGUID {
+							continue
+						}
+						id := cand.EffectiveID()
+						if isNonCanonicalSendID(id) {
+							continue
+						}
+						if (cms > 0 && cand.CMS == cms) || (params.Content != "" && cand.Content == params.Content) {
+							cCopy := cand
+							canonicalMsg = &cCopy
+							break
+						}
+					}
 				}
 			}
 		}
+	}
+
+	msgID := rawID
+	contentHash := ""
+	if canonicalMsg != nil {
+		msgID = canonicalMsg.EffectiveID()
+		if canonicalMsg.CMS > 0 {
+			cms = canonicalMsg.CMS
+		}
+		contentHash = computeMessageFingerprint(*canonicalMsg)
+	} else if len(params.Attachments) == 0 {
+		contentHash = computeMessageFingerprint(mcpclient.Message{Content: params.Content})
 	}
 	if msgID == "" {
 		return nil, fmt.Errorf("mssgs send_message succeeded but returned no message_id")
@@ -1986,7 +2224,12 @@ func (c *MssgsClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 		cms = time.Now().UnixMilli()
 	}
 
+	c.markRecentlySent(rawID)
 	c.markRecentlySent(msgID)
+	c.markRecentlySentCMS(channelGUID, cms)
+	if rawID != "" {
+		c.recordSeenMessage(channelGUID, rawID, cms)
+	}
 	c.recordSeenMessage(channelGUID, msgID, cms)
 
 	c.mu.Lock()
@@ -2003,7 +2246,7 @@ func (c *MssgsClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 			Timestamp: time.UnixMilli(cms),
 			Metadata: &MessageMetadata{
 				CMS:         cms,
-				ContentHash: computeMessageFingerprint(mcpclient.Message{Content: params.Content}),
+				ContentHash: contentHash,
 			},
 		},
 		StreamOrder: cms,
@@ -2014,7 +2257,16 @@ func (c *MssgsClient) HandleMatrixEdit(ctx context.Context, msg *bridgev2.Matrix
 	if c.mcp == nil || !c.IsLoggedIn() {
 		return fmt.Errorf("mssgs MCP server is not connected")
 	}
-	return c.mcp.EditMessage(ctx, string(msg.Portal.ID), string(msg.EditTarget.ID), matrixContentToMarkdown(msg.Content))
+	newText := matrixContentToMarkdown(msg.Content)
+	newHash := computeMessageFingerprint(mcpclient.Message{Content: newText})
+	c.markRecentlyEdited(string(msg.EditTarget.ID), newHash)
+	if err := c.mcp.EditMessage(ctx, string(msg.Portal.ID), string(msg.EditTarget.ID), newText); err != nil {
+		return err
+	}
+	if meta, ok := msg.EditTarget.Metadata.(*MessageMetadata); ok && meta != nil {
+		meta.ContentHash = newHash
+	}
+	return nil
 }
 
 func (c *MssgsClient) HandleMatrixMessageRemove(ctx context.Context, msg *bridgev2.MatrixMessageRemove) error {

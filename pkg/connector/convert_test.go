@@ -3,6 +3,7 @@ package connector
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -297,5 +298,174 @@ func TestParseMuteUntil(t *testing.T) {
 	ts := time.Now().Add(time.Hour).Truncate(time.Millisecond)
 	if got := parseMuteUntil(mcpclient.MutedEntry{MutedUntil: ts.UnixMilli()}); !got.Equal(ts) {
 		t.Fatalf("got %v, want %v", got, ts)
+	}
+}
+
+func TestIsNonCanonicalSendID(t *testing.T) {
+	if !isNonCanonicalSendID("") {
+		t.Fatal("empty id should be non-canonical")
+	}
+	if !isNonCanonicalSendID("a586f4bae918ac15b51f71ec180883c0b89a3b96c2da26baddcaa91a3d8c8050") {
+		t.Fatal("64-char hex guid should be non-canonical")
+	}
+	if !isNonCanonicalSendID("local-api-1797490595738-123") {
+		t.Fatal("local-api-* temp id should be non-canonical")
+	}
+	if isNonCanonicalSendID("l01ZZ0efa-d7e1ffb0-fc1a-4d72-9a57-6250a50c8c1b") {
+		t.Fatal("l01ZZ... id should be canonical")
+	}
+	if isNonCanonicalSendID("evtZZd416-697e80fd-1751-34f3-f027-ffe74f9272b0") {
+		t.Fatal("evtZZ... id should be canonical")
+	}
+}
+
+func TestInflightSendEchoSuppressionAndCanonicalCapture(t *testing.T) {
+	c := NewMssgsClient(&MssgsConnector{}, &bridgev2.UserLogin{
+		UserLogin: &database.UserLogin{ID: "self1"},
+	}, &UserLoginMetadata{UserGUID: "self1"})
+
+	w := &inflightSend{
+		channelGUID: "ch1",
+		content:     "https://github.com/DeviaVir/mssgs-bridge",
+		startedAt:   time.Now(),
+		matchedCh:   make(chan mcpclient.Message, 1),
+	}
+	c.registerInflightSend(w)
+	defer c.unregisterInflightSend(w)
+
+	// 1. Synthetic hex-GUID echo emitted by local-api:add-event should be suppressed, not delivered to matchedCh.
+	hexEcho := mcpclient.Message{
+		ID:          "a586f4bae918ac15b51f71ec180883c0b89a3b96c2da26baddcaa91a3d8c8050",
+		ChannelGUID: "ch1",
+		AuthorGUID:  "self1",
+		Content:     "https://github.com/DeviaVir/mssgs-bridge",
+		CMS:         1797490595738,
+	}
+	if !c.matchInflightSend(hexEcho) {
+		t.Fatal("expected hex echo to match inflight send")
+	}
+	select {
+	case m := <-w.matchedCh:
+		t.Fatalf("did not expect non-canonical hex echo on matchedCh, got %+v", m)
+	default:
+	}
+
+	// 2. Canonical ws:message_create echo should be suppressed AND delivered to matchedCh.
+	canonicalEcho := mcpclient.Message{
+		ID:          "l01ZZ0efa-d7e1ffb0-fc1a-4d72-9a57-6250a50c8c1b",
+		ChannelGUID: "ch1",
+		AuthorGUID:  "self1",
+		Content:     "https://github.com/DeviaVir/mssgs-bridge",
+		CMS:         1797490595738,
+	}
+	if !c.matchInflightSend(canonicalEcho) {
+		t.Fatal("expected canonical echo to match inflight send")
+	}
+	select {
+	case got := <-w.matchedCh:
+		if got.EffectiveID() != canonicalEcho.ID {
+			t.Fatalf("got canonical id %q, want %q", got.EffectiveID(), canonicalEcho.ID)
+		}
+	default:
+		t.Fatal("expected canonical echo on matchedCh")
+	}
+	if !c.isRecentlySentCMS("ch1", 1797490595738) {
+		t.Fatal("expected (ch1, cms) to be marked recently sent")
+	}
+}
+
+func TestBuildMultipartEditIgnoresLinkPreviewUnfurl(t *testing.T) {
+	c := NewMssgsClient(&MssgsConnector{}, &bridgev2.UserLogin{
+		UserLogin: &database.UserLogin{ID: "u1"},
+	}, &UserLoginMetadata{})
+	origMsg := mcpclient.Message{
+		ID:      "l01ZZ0efa-1",
+		Content: "https://github.com/DeviaVir/mssgs-bridge check it out",
+		CMS:     1797490595738,
+	}
+	existing := []*database.Message{{
+		ID:     "l01ZZ0efa-1",
+		PartID: "",
+		Metadata: &MessageMetadata{
+			CMS:         origMsg.CMS,
+			ContentHash: computeMessageFingerprint(origMsg),
+		},
+	}}
+
+	// Server-side link preview unfurl adds Embeds without changing Content.
+	unfurled := origMsg
+	unfurled.Embeds = []mcpclient.Embed{{
+		URL:   "https://github.com/DeviaVir/mssgs-bridge",
+		Title: "GitHub - DeviaVir/mssgs-bridge",
+	}}
+	if _, err := c.buildMultipartEdit(t.Context(), nil, nil, existing, unfurled); !errors.Is(err, bridgev2.ErrIgnoringRemoteEvent) {
+		t.Fatalf("expected ErrIgnoringRemoteEvent for embed-only update, got %v", err)
+	}
+
+	// Genuine text edit must still produce a ConvertedEdit.
+	edited := unfurled
+	edited.Content = "https://github.com/DeviaVir/mssgs-bridge updated text"
+	res, err := c.buildMultipartEdit(t.Context(), nil, nil, existing, edited)
+	if err != nil {
+		t.Fatalf("unexpected error for real text edit: %v", err)
+	}
+	if res == nil || len(res.ModifiedParts) != 1 {
+		t.Fatalf("expected 1 modified part, got %+v", res)
+	}
+}
+
+func TestHandleMatrixMessageCanonicalizesHexGUID(t *testing.T) {
+	const (
+		hexID       = "a586f4bae918ac15b51f71ec180883c0b89a3b96c2da26baddcaa91a3d8c8050"
+		canonicalID = "l01ZZ0efa-d7e1ffb0-fc1a-4d72-9a57-6250a50c8c1b"
+		cmsVal      = int64(1797490595738)
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any            `json:"id"`
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		name, _ := req.Params["name"].(string)
+		var payload string
+		switch name {
+		case "send_message":
+			payload = `{"sent":true,"id":"` + hexID + `","cms":1797490595738}`
+		case "read_channel":
+			payload = `{"channel_guid":"ch1","messages":[{"id":"` + canonicalID + `","channel_guid":"ch1","author_guid":"self1","content":"hello world","cms":1797490595738}]}`
+		default:
+			payload = `{}`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      req.ID,
+			"result": map[string]any{
+				"content": []map[string]any{{"type": "text", "text": payload}},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	c := NewMssgsClient(&MssgsConnector{}, &bridgev2.UserLogin{
+		UserLogin: &database.UserLogin{ID: "self1"},
+	}, &UserLoginMetadata{UserGUID: "self1"})
+	c.mcp = mcpclient.New(srv.URL, "tok")
+	c.loggedIn.Store(true)
+
+	portal := &bridgev2.Portal{Portal: &database.Portal{PortalKey: networkid.PortalKey{ID: "ch1"}}}
+	mm := &bridgev2.MatrixMessage{}
+	mm.Portal = portal
+	mm.Content = &event.MessageEventContent{MsgType: event.MsgText, Body: "hello world"}
+	resp, err := c.HandleMatrixMessage(t.Context(), mm)
+	if err != nil {
+		t.Fatalf("HandleMatrixMessage failed: %v", err)
+	}
+	if string(resp.DB.ID) != canonicalID {
+		t.Fatalf("expected canonical ID %q, got %q", canonicalID, resp.DB.ID)
+	}
+	if !c.isRecentlySent(hexID) || !c.isRecentlySent(canonicalID) || !c.isRecentlySentCMS("ch1", cmsVal) {
+		t.Fatalf("expected hex ID, canonical ID, and (channel, cms) to be marked recently sent")
 	}
 }

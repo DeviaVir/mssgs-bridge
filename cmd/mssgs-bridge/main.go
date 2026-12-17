@@ -18,7 +18,7 @@ func main() {
 		Name:        "mssgs-bridge",
 		Description: "A Matrix/Beeper puppeting bridge for mss.gs backed by the local mssgs desktop MCP server.",
 		URL:         "https://github.com/DeviaVir/mssgs-bridge",
-		Version:     "0.3.0",
+		Version:     "0.3.1",
 		Connector:   connector.NewMssgsConnector(),
 	}
 	m.PostInit = func() {

@@ -174,6 +174,11 @@ func computeMessageFingerprint(msg mcpclient.Message) string {
 	if msg.MessageContainer != nil {
 		b, _ := json.Marshal(msg.MessageContainer)
 		h.Write(b)
+		h.Write([]byte{0})
+	}
+	if loc := extractLocationFromMessage(msg); loc != nil {
+		b, _ := json.Marshal(loc)
+		h.Write(b)
 	}
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
