@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            goos: linux
+            goarch: amd64
+          - os: macos-latest
+            goos: darwin
+            goarch: arm64
+    runs-on: ${{ matrix.os }}
+    env:
+      GOEXPERIMENT: jsonv2
+      CGO_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: go vet -tags goolm ./...
+
+      - name: Test
+        run: go test -count=1 -race -tags goolm ./...
+
+      - name: Build
+        run: go build -tags goolm -o mssgs-bridge-${{ matrix.goos }}-${{ matrix.goarch }} ./cmd/mssgs-bridge

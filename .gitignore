@@ -1,0 +1,9 @@
+/mssgs-bridge
+/mssgs-bridge-*
+*.db
+*.db-wal
+*.db-shm
+config.yaml
+registration.yaml
+mcp.token
+logs/
