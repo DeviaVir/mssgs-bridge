@@ -141,4 +141,5 @@ type MessageMetadata struct {
 	ContentHash   string `json:"content_hash,omitempty"`
 	IsOneView     bool   `json:"is_one_view,omitempty"`
 	OneViewOpened bool   `json:"one_view_opened,omitempty"`
+	Disappearing  bool   `json:"disappearing,omitempty"`
 }

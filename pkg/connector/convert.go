@@ -359,11 +359,16 @@ func (c *MssgsClient) convertMssgsMessage(
 	intent bridgev2.MatrixAPI,
 	msg mcpclient.Message,
 ) (*bridgev2.ConvertedMessage, error) {
+	oneView := msg.OneView
+	if c.hidesDisappearing(msg) {
+		msg = disappearingStandIn(msg)
+	}
 	if c.mcp != nil && msg.ChannelGUID != "" && msg.EffectiveID() != "" &&
 		(msg.HasEmbeds || msg.HasMore || msg.MessageContainer != nil || (strings.TrimSpace(msg.Content) == "" && len(msg.Attachments) == 0)) {
 		if full, err := c.mcp.GetMessage(ctx, msg.ChannelGUID, msg.EffectiveID()); err == nil && full != nil {
 			if full.Content != "" || full.MessageContainer != nil || len(full.Embeds) > 0 || len(full.Attachments) > 0 || full.Location != nil || len(full.More) > 0 {
 				msg = *full
+				msg.OneView = oneView
 			}
 		}
 	}
@@ -584,6 +589,14 @@ func (c *MssgsClient) convertMssgsMessage(
 			Content:    &content,
 			DBMetadata: &MessageMetadata{CMS: msg.CMS, ContentHash: fingerprint},
 		})
+	}
+
+	if oneView {
+		for _, part := range cm.Parts {
+			if meta, ok := part.DBMetadata.(*MessageMetadata); ok && meta != nil {
+				meta.Disappearing = true
+			}
+		}
 	}
 
 	cm.MergeCaption()

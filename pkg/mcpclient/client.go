@@ -1012,6 +1012,8 @@ type Message struct {
 	HasEmbeds        bool              `json:"has_embeds"`
 	Edited           bool              `json:"edited"`
 	Deleted          bool              `json:"deleted"`
+	// OneView marks a disappearing message: mssgs deletes it for both people once they have seen it.
+	OneView bool `json:"one_view"`
 }
 
 func (m *Message) EffectiveID() string {

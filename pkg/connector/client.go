@@ -690,6 +690,10 @@ func (c *MssgsClient) syncAll(ctx context.Context, isInitial bool) {
 				c.lastConfirmedRead[ch.ChannelGUID] = confirmedCMS
 			}
 			c.mu.Unlock()
+			// read_channel marks a DM as read, so an unread one waits for its next catch-up.
+			if stampErr == nil && confirmedCMS >= latestCMS {
+				c.checkDisappeared(ctx, ch.ChannelGUID)
+			}
 			c.syncPinnedMessages(ctx, ch.ChannelGUID)
 			continue
 		}
@@ -973,6 +977,7 @@ func (c *MssgsClient) catchUpChannel(ctx context.Context, channelGUID string, af
 		c.enqueueIncomingMessage(msg, true)
 		c.enqueueMessageReactions(msg)
 	}
+	c.removeDisappeared(channelGUID, c.bridgedDisappearing(ctx, channelGUID), msgs)
 
 	// Only advance reconciledCMS when the read was non-stale.
 	if !resp.Stale && maxServedCMS > afterCMS {
@@ -1683,7 +1688,7 @@ func (c *MssgsClient) enqueueIncomingMessage(msg mcpclient.Message, useUpsert bo
 			return c.convertMssgsMessage(ctx, portal, intent, data)
 		},
 		HandleExistingFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data mcpclient.Message) (bridgev2.UpsertResult, error) {
-			if len(existing) == 0 {
+			if len(existing) == 0 || c.hidesDisappearing(data) {
 				return bridgev2.UpsertResult{}, nil
 			}
 			newHash := computeMessageFingerprint(data)
@@ -1722,7 +1727,8 @@ func (c *MssgsClient) buildMultipartEdit(
 	existing []*database.Message,
 	data mcpclient.Message,
 ) (*bridgev2.ConvertedEdit, error) {
-	if len(existing) == 0 {
+	// A hidden disappearing message has nothing to update, and an own one sent from Matrix must keep its text.
+	if len(existing) == 0 || c.hidesDisappearing(data) {
 		return nil, bridgev2.ErrIgnoringRemoteEvent
 	}
 	// Ignore server-side message_update events that did not change user-visible content
@@ -2245,8 +2251,9 @@ func (c *MssgsClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 			SenderID:  c.GetUserID(),
 			Timestamp: time.UnixMilli(cms),
 			Metadata: &MessageMetadata{
-				CMS:         cms,
-				ContentHash: contentHash,
+				CMS:          cms,
+				ContentHash:  contentHash,
+				Disappearing: canonicalMsg != nil && canonicalMsg.OneView,
 			},
 		},
 		StreamOrder: cms,
@@ -2888,6 +2895,8 @@ func (c *MssgsClient) ResolveMedia(ctx context.Context, portal *bridgev2.Portal,
 	if err != nil {
 		return nil, fmt.Errorf("failed to upload view-once media to Matrix: %w", err)
 	}
+	// Only now: until it is uploaded, this file is the only copy left.
+	c.removeOneViewFile(filePath)
 
 	info := &event.FileInfo{
 		MimeType: mimeType,
@@ -2924,6 +2933,17 @@ func (c *MssgsClient) ResolveMedia(ctx context.Context, portal *bridgev2.Portal,
 	}, nil
 }
 
+// removeOneViewFile deletes the local copy that open_one_view_attachment wrote.
+func (c *MssgsClient) removeOneViewFile(path string) {
+	info, err := os.Lstat(path)
+	if err == nil && info.Mode().IsRegular() {
+		err = os.Remove(path)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		c.UserLogin.Log.Warn().Err(err).Msg("Failed to delete local view-once file")
+	}
+}
+
 func (c *MssgsClient) HandleMatrixViewLimitedMedia(ctx context.Context, msg *bridgev2.MatrixViewLimitedMedia) error {
 	if c.mcp == nil || !c.IsLoggedIn() || msg == nil || msg.Message == nil {
 		return nil
@@ -2932,9 +2952,11 @@ func (c *MssgsClient) HandleMatrixViewLimitedMedia(ctx context.Context, msg *bri
 	if meta == nil || !meta.IsOneView || meta.OneViewOpened {
 		return nil
 	}
-	if _, err := c.mcp.OpenOneViewAttachment(ctx, string(msg.Portal.ID), string(msg.Message.ID)); err != nil {
+	res, err := c.mcp.OpenOneViewAttachment(ctx, string(msg.Portal.ID), string(msg.Message.ID))
+	if err != nil {
 		return err
 	}
+	c.removeOneViewFile(res.EffectivePath())
 	meta.OneViewOpened = true
 	_ = c.UserLogin.Bridge.DB.Message.Update(ctx, msg.Message)
 	return nil

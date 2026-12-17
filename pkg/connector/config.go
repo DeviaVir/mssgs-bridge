@@ -26,6 +26,8 @@ bridge_call_notifications: true
 sync_viewing_chat: true
 # Sync mssgs pinned messages to Matrix m.room.pinned_events.
 sync_pins: true
+# Bridge the content of disappearing mssgs messages. When false, a notice to open them in mssgs is bridged instead.
+bridge_disappearing_messages: false
 # Allowed hostnames for local MCP URLs submitted via login (prevents SSRF).
 allowed_mcp_hosts:
   - 127.0.0.1
@@ -47,6 +49,7 @@ type Config struct {
 	BridgeCallNotifications    *bool  `yaml:"bridge_call_notifications"`
 	SyncViewingChat            *bool    `yaml:"sync_viewing_chat"`
 	SyncPins                   *bool    `yaml:"sync_pins"`
+	BridgeDisappearingMessages *bool    `yaml:"bridge_disappearing_messages"`
 	AllowedMCPHosts            []string `yaml:"allowed_mcp_hosts"`
 	AllowedTokenDirs           []string `yaml:"allowed_token_dirs"`
 }
@@ -64,6 +67,9 @@ func (c *Config) WantDMRequests() bool          { return boolDefault(c.BridgeDMR
 func (c *Config) WantCallNotifications() bool   { return boolDefault(c.BridgeCallNotifications, true) }
 func (c *Config) WantSyncViewingChat() bool     { return boolDefault(c.SyncViewingChat, true) }
 func (c *Config) WantSyncPins() bool            { return boolDefault(c.SyncPins, true) }
+func (c *Config) WantDisappearingMessages() bool {
+	return boolDefault(c.BridgeDisappearingMessages, false)
+}
 
 func (c *Config) ApplyDefaults() {
 	if c.DefaultMCPURL == "" {
@@ -98,6 +104,7 @@ func upgradeConfig(helper configupgrade.Helper) {
 	helper.Copy(configupgrade.Bool, "bridge_call_notifications")
 	helper.Copy(configupgrade.Bool, "sync_viewing_chat")
 	helper.Copy(configupgrade.Bool, "sync_pins")
+	helper.Copy(configupgrade.Bool, "bridge_disappearing_messages")
 	helper.Copy(configupgrade.List, "allowed_mcp_hosts")
 	helper.Copy(configupgrade.List, "allowed_token_dirs")
 }
